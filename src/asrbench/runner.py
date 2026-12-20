@@ -236,7 +236,12 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
                     "realtime-ws with client aiohttp needs the websocket "
                     f"extra: {error}"
                 ) from error
-            return RealtimeWebSocketAdapter.owning_session()
+            from asrbench.adapters.session_ack import session_ack_options
+
+            ack, grace = session_ack_options(target.transport_options)
+            return RealtimeWebSocketAdapter.owning_session(
+                session_ack=ack, session_ack_grace_s=grace
+            )
         raise ConfigError(
             f"realtime-ws client {client!r} is not aiohttp or lane-engine"
         )

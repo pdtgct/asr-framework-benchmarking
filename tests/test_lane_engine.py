@@ -509,14 +509,66 @@ def test_lane_engine_refuses_a_missing_binary(tmp_path: Path) -> None:
         LaneEngineAdapter.from_target(config.target)
 
 
+def test_session_ack_none_streams_without_session_updated(
+    tmp_path: Path,
+) -> None:
+    # vLLM core's /v1/realtime answers session.update only with an error;
+    # the fake's no-update model behaves that way.
+    clip = _clip(tmp_path, 0.45)
+
+    async def body(fake: FakeRealtime) -> tuple[SessionOutcome, ...]:
+        results = []
+        for ack, model in (
+            ("none", "no-update"),
+            ("updated", "no-update"),
+            ("none", "error-before-update"),
+        ):
+            client = RealtimeWebSocketAdapter.owning_session(
+                session_ack=ack, session_ack_grace_s=0.1
+            )
+            try:
+                results.append(
+                    await client.run(
+                        _request(fake.url, clip, model=model, timeout_s=0.5)
+                    )
+                )
+            finally:
+                await client.aclose()
+        return tuple(results)
+
+    assumed, waited, rejected = _serve(body)
+    assert assumed.transcript and assumed.error_detail is None
+    assert assumed.configured
+    assert "session_update_assumed_at" in assumed.protocol_extras["markers"]
+    assert waited.timed_out and not waited.transcript
+    assert not rejected.configured and rejected.protocol_errors
+
+
+def test_session_ack_options_are_checked() -> None:
+    from asrbench.adapters.session_ack import session_ack_options
+
+    assert session_ack_options({}) == ("updated", 1.0)
+    assert session_ack_options(
+        {"session_ack": "none", "session_ack_grace_s": 0.5}
+    ) == ("none", 0.5)
+    with pytest.raises(ConfigError, match="not updated or none"):
+        session_ack_options({"session_ack": "created"})
+    with pytest.raises(ConfigError, match="positive number"):
+        session_ack_options({"session_ack_grace_s": 0})
+
+
 # -- engine tier ----------------------------------------------------------
 
 
 async def _both(
-    fake: FakeRealtime, request: SessionRequest
+    fake: FakeRealtime, request: SessionRequest, ack: str = "updated"
 ) -> tuple[SessionOutcome, SessionOutcome, list[str], list[str]]:
-    aio = RealtimeWebSocketAdapter.owning_session()
-    engine = LaneEngineAdapter(str(_BINARY))
+    aio = RealtimeWebSocketAdapter.owning_session(
+        session_ack=ack, session_ack_grace_s=_GRACE_S
+    )
+    engine = LaneEngineAdapter(
+        str(_BINARY), session_ack=ack, session_ack_grace_s=_GRACE_S
+    )
     await engine.start()
     try:
         left = await aio.run(request)
@@ -533,7 +585,11 @@ async def _both(
     return left, right, left_kinds, right_kinds
 
 
+_GRACE_S = 0.1
+
+
 @needs_engine
+@pytest.mark.parametrize("ack", ["updated", "none"])
 @pytest.mark.parametrize(
     ("model", "seconds", "rate"),
     [
@@ -547,7 +603,7 @@ async def _both(
     ],
 )
 def test_engine_matches_aiohttp_session_by_session(
-    tmp_path: Path, model: str, seconds: float, rate: int
+    tmp_path: Path, model: str, seconds: float, rate: int, ack: str
 ) -> None:
     clip = _clip(tmp_path, seconds, rate)
 
@@ -557,7 +613,7 @@ def test_engine_matches_aiohttp_session_by_session(
             # Nothing listens on the port the fake had before it stopped.
             await fake.stop()
         request = _request(url, clip, model=model, rate=rate, timeout_s=0.5)
-        return await _both(fake, request)
+        return await _both(fake, request, ack)
 
     left, right, left_kinds, right_kinds = _serve(body)
     assert _comparable(right) == _comparable(left)

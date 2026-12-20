@@ -352,8 +352,10 @@ async fn drive(
             }
         }
         let mut state = reader_shared.lock().unwrap();
-        let updated = flags_tx.borrow().updated;
-        if !updated
+        // `configured` is set by `session.updated`, or when `session_ack`
+        // `none` assumed the update after its grace.
+        let configured = state.outcome.configured;
+        if !configured
             && state.outcome.protocol_errors.is_empty()
             && !state.outcome.protocol_extras.contains_key("exception")
         {
@@ -383,22 +385,38 @@ async fn drive(
     }
     send(socket, &update).await?;
 
-    let timeout = std::time::Duration::from_secs_f64(request.timeout_s);
+    let ack_none = request.session_ack == "none";
+    let mut assumed = false;
+    let timeout = std::time::Duration::from_secs_f64(if ack_none {
+        request.session_ack_grace_s
+    } else {
+        request.timeout_s
+    });
     if tokio::time::timeout(timeout, flags.wait_for(|f| f.handshake_complete))
         .await
         .is_err()
     {
         let mut state = shared.lock().unwrap();
-        state
-            .outcome
-            .protocol_extras
-            .insert("timed_out".into(), Value::Bool(true));
-        state.outcome.protocol_extras.insert(
-            "exception".into(),
-            Value::String("TimeoutError: session.updated was not received".into()),
-        );
+        if ack_none {
+            // No rejection within the grace: the server took the update.
+            // Admission is inferred, not reported.
+            state.outcome.configured = true;
+            state
+                .outcome
+                .marker("session_update_assumed_at", Value::String(utc_timestamp()));
+            assumed = true;
+        } else {
+            state
+                .outcome
+                .protocol_extras
+                .insert("timed_out".into(), Value::Bool(true));
+            state.outcome.protocol_extras.insert(
+                "exception".into(),
+                Value::String("TimeoutError: session.updated was not received".into()),
+            );
+        }
     }
-    if !flags.borrow().updated {
+    if !(flags.borrow().updated || assumed) {
         return Ok(());
     }
 

@@ -35,6 +35,20 @@ pub struct SessionRequest {
     pub workload_mode: String,
     #[serde(default = "wideband")]
     pub sample_rate_hertz: u32,
+    /// `updated` waits for `session.updated`; `none` streams once no
+    /// `error` arrived within `session_ack_grace_s`.
+    #[serde(default = "ack_updated")]
+    pub session_ack: String,
+    #[serde(default = "ack_grace")]
+    pub session_ack_grace_s: f64,
+}
+
+fn ack_updated() -> String {
+    "updated".into()
+}
+
+fn ack_grace() -> f64 {
+    1.0
 }
 
 fn streaming() -> String {
