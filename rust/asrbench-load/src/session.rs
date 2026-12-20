@@ -73,7 +73,17 @@ type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 #[derive(Default)]
 struct Socket {
     sink: Option<Sink>,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<ReaderTask>,
+}
+
+/// The socket's reader task, aborted when dropped, so that no path leaves it
+/// holding the stream half of a socket this session no longer owns.
+struct ReaderTask(JoinHandle<()>);
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 type SharedSocket = Arc<tokio::sync::Mutex<Socket>>;
@@ -176,11 +186,26 @@ pub async fn run(
             sink.send(Message::Close(Some(frame))).await?;
             sink.close().await
         };
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+        let failure = match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("WebSocketError: {error}")),
+            Err(_) => Some(format!("TimeoutError: after {CLOSE_TIMEOUT:?}")),
+        };
+        // Without a Close frame the connection still closes: the sink is
+        // dropped here and the stream half with the reader below, so the
+        // server sees the TCP connection end before the outcome leaves.
+        if let Some(detail) = failure {
+            shared
+                .lock()
+                .unwrap()
+                .outcome
+                .protocol_extras
+                .insert("close_frame_error".into(), Value::String(detail));
+        }
     }
-    if let Some(reader) = reader {
-        reader.abort();
-        let _ = reader.await;
+    if let Some(mut reader) = reader {
+        reader.0.abort();
+        let _ = (&mut reader.0).await;
     }
     let mut guard = shared.lock().unwrap();
     let outcome = &mut guard.outcome;
@@ -232,7 +257,6 @@ async fn drive(
         .await
         .map_err(|e| format!("WebSocketError: {e}"))?;
     let (sink, mut stream) = ws.split();
-    socket.lock().await.sink = Some(sink);
     let (flags_tx, mut flags) = watch::channel(Flags::default());
 
     let reader_shared = shared.clone();
@@ -324,7 +348,14 @@ async fn drive(
             f.done = true;
         });
     });
-    socket.lock().await.reader = Some(reader);
+    // One guard stores both halves: a stop that wins at this await drops
+    // them together, and dropping `ReaderTask` aborts the reader.
+    let reader = ReaderTask(reader);
+    {
+        let mut socket = socket.lock().await;
+        socket.sink = Some(sink);
+        socket.reader = Some(reader);
+    }
 
     let mut update = json!({"type": "session.update", "model": request.model});
     if let Some(cadence) = request.cadence_ms {

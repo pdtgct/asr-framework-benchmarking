@@ -61,6 +61,9 @@ def _mirror_failure(outcome: SessionOutcome) -> None:
         outcome.error_detail = detail
 
 
+#: The only rate this dialect sends; the server assumes it.
+SAMPLE_RATE_HERTZ = 16_000
+
 #: Modes that are expected to yield a final transcript.
 TRANSCRIBING_MODES = frozenset({"full", "late-start"})
 
@@ -145,6 +148,14 @@ class RealtimeWebSocketAdapter:
             response_latency_clock=RESPONSE_LATENCY_CLOCK,
         )
         extras = outcome.protocol_extras
+        if request.sample_rate_hertz != SAMPLE_RATE_HERTZ:
+            # The realtime dialect has no field that declares the rate.
+            extras["exception"] = (
+                f"ConfigError: realtime-ws sends only {SAMPLE_RATE_HERTZ} Hz, "
+                f"not {request.sample_rate_hertz}"
+            )
+            _mirror_failure(outcome)
+            return outcome
 
         first_append_at: float | None = None
         latest_append_at: float | None = None

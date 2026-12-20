@@ -43,6 +43,9 @@ async fn main() {
 
     let mut controls: HashMap<String, Controls> = HashMap::new();
     let mut sessions = JoinSet::new();
+    // A session task that panics publishes nothing; this map names its label
+    // so the loop can retire its controls and answer it with `error`.
+    let mut task_labels: HashMap<tokio::task::Id, String> = HashMap::new();
     // A session publishes its outcome through this loop, which retires the
     // session's controls first: a later line for that label finds nothing.
     let (finished_tx, mut finished_rx) =
@@ -55,7 +58,9 @@ async fn main() {
             Some((label, outcome)) = finished_rx.recv() => {
                 controls.remove(&label);
                 let _ = lines_tx.send(protocol::outcome_line(&outcome));
-                while sessions.try_join_next().is_some() {}
+            }
+            Some(joined) = sessions.join_next_with_id(), if !sessions.is_empty() => {
+                reap(joined, &mut task_labels, &mut controls, &lines_tx);
             }
             line = input.next_line() => {
                 let line = match line {
@@ -113,10 +118,12 @@ async fn main() {
                         controls.insert(label.clone(), Controls { release: Some(release_tx), stop: stop_tx });
                         let lines = lines_tx.clone();
                         let finished = finished_tx.clone();
-                        sessions.spawn(async move {
+                        let task_label = label.clone();
+                        let handle = sessions.spawn(async move {
                             let outcome = session::run(request, barrier, lines, release_rx, stop_rx).await;
                             let _ = finished.send((label, outcome));
                         });
+                        task_labels.insert(handle.id(), task_label);
                     }
                     Inbound::Release { label, markers } => {
                         if let Some(release) = controls.get_mut(&label).and_then(|c| c.release.take()) {
@@ -152,9 +159,10 @@ async fn main() {
                 controls.remove(&label);
                 let _ = lines_tx.send(protocol::outcome_line(&outcome));
             }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                if joined.is_none() {
-                    break;
+            joined = sessions.join_next_with_id(), if !sessions.is_empty() => {
+                match joined {
+                    Some(joined) => reap(joined, &mut task_labels, &mut controls, &lines_tx),
+                    None => break,
                 }
             }
         }
@@ -165,4 +173,27 @@ async fn main() {
     drop(controls);
     drop(lines_tx);
     let _ = writer.await;
+}
+
+/// Retire a finished session task. A task that panicked published no
+/// outcome, so its label is answered with `error`, which fails that session.
+fn reap(
+    joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+    task_labels: &mut HashMap<tokio::task::Id, String>,
+    controls: &mut HashMap<String, Controls>,
+    lines_tx: &mpsc::UnboundedSender<Value>,
+) {
+    match joined {
+        Ok((id, ())) => {
+            task_labels.remove(&id);
+        }
+        Err(error) => {
+            if let Some(label) = task_labels.remove(&error.id())
+                && controls.remove(&label).is_some()
+            {
+                let detail = format!("session task failed: {error}");
+                let _ = lines_tx.send(protocol::error_line(Some(&label), &detail));
+            }
+        }
+    }
 }

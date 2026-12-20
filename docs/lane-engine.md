@@ -96,9 +96,16 @@ Dispatch rules:
   raises `ConfigError` unless the protocol matches, `clock` is the clock named below, and
   `t0 <= now_s <= t1`. A refused start refuses the run; it does not produce failed
   sessions.
-- **Engine exit.** When standard output reaches end of file, every waiting `run` returns
-  at once an `errored` outcome whose `error_detail` carries the exit code, and every later
-  `run` does the same without writing.
+- **Engine exit.** When standard output reaches end of file, the adapter waits up to
+  `EXIT_AFTER_EOF_S` (1 s) for the exit code. Every waiting `run` then returns an
+  `errored` outcome whose `error_detail` carries the exit code, or says that the engine is
+  still running, in which case the adapter kills it. Every later `run` does the same
+  without writing.
+- **Session task failure.** A session task that panics publishes no outcome; the engine
+  answers its label with `error`, which fails that session.
+- **Close frame.** The engine bounds the Close frame by 1 s. If sending it fails, the
+  outcome's `protocol_extras` carries `close_frame_error`, and the engine still drops both
+  halves of the socket, so the TCP connection ends before the outcome is written.
 - **Python exit.** End of file on the engine's standard input is `shutdown`: the engine
   cancels every open session, so no load continues against the server.
 - **Close.** `aclose` writes `shutdown` within `SHUTDOWN_WRITE_TIMEOUT_S` (2 s), waits up

@@ -36,6 +36,8 @@ CANCEL_ACK_TIMEOUT_S = 5.0
 #: Bound on writing ``shutdown``; then on the process exiting.
 SHUTDOWN_WRITE_TIMEOUT_S = 2.0
 CLOSE_TIMEOUT_S = 10.0
+#: Bound on the process exiting after it closed its standard output.
+EXIT_AFTER_EOF_S = 1.0
 _OUTCOME_FIELDS = frozenset(item.name for item in fields(SessionOutcome))
 #: Stream buffer limit: an outcome line carries every interim latency.
 _LINE_LIMIT = 64 * 1024 * 1024
@@ -64,6 +66,10 @@ class LaneEngineAdapter:
         self._barriers: dict[str, SessionAdmissionBarrier] = {}
         self._barrier_tasks: dict[str, asyncio.Task[None]] = {}
         self._start_lock = asyncio.Lock()
+        #: Set once ``hello`` is accepted; a refused start is kept, so no
+        #: later ``run`` uses a half-started engine.
+        self._started = False
+        self._start_error: ConfigError | None = None
         self._dead: str | None = None
         self._clock_record: dict[str, Any] = {}
         #: Outcomes for a label with no waiting session; never matched.
@@ -98,8 +104,16 @@ class LaneEngineAdapter:
                 protocol, or reads another clock.
         """
         async with self._start_lock:
-            if self._process is None:
+            if self._start_error is not None:
+                raise self._start_error
+            if self._started:
+                return
+            try:
                 await self._launch()
+            except ConfigError as error:
+                self._start_error = error
+                raise
+            self._started = True
 
     async def _launch(self) -> None:
         self._process = await asyncio.create_subprocess_exec(
@@ -148,8 +162,8 @@ class LaneEngineAdapter:
     ) -> SessionOutcome:
         """Run one session in the engine and return its outcome."""
         del progress_callback  # diagnostics stay in the engine's stderr
-        if self._process is None:
-            await self.start()
+        # Waits on the start lock while another caller validates ``hello``.
+        await self.start()
         if self._dead is not None:
             # The runner records this as an errored session.
             raise LaneEngineError(self._dead)
@@ -164,26 +178,29 @@ class LaneEngineAdapter:
             self._barriers[label] = admission_barrier
         payload = asdict(request)
         payload["clip_path"] = str(request.clip_path)
-        written = False
+        # Set as soon as the session line is in the pipe's buffer, before
+        # ``drain``: from then on the engine will open the session.
+        written: list[bool] = []
         try:
             await self._write(
                 {
                     "op": "session",
                     "request": payload,
                     "barrier": admission_barrier is not None,
-                }
+                },
+                enqueued=written,
             )
-            written = True
             return await asyncio.shield(future)
         except asyncio.CancelledError:
             # The runner's hang guard fired. Stop the engine session and
             # wait for its outcome, which the engine publishes only after
             # closing the socket, before the lane opens its next session.
-            # One bound covers the write and the wait.
+            # One bound covers the write and the wait, and the timeout
+            # cancels both: nothing outlives this handler.
             if written:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
-                        asyncio.shield(self._cancel_and_wait(label, future)),
+                        self._cancel_and_wait(label, future),
                         timeout=CANCEL_ACK_TIMEOUT_S,
                     )
             raise
@@ -229,13 +246,17 @@ class LaneEngineAdapter:
             task.cancel()
         self._barrier_tasks.clear()
 
-    async def _write(self, message: dict[str, Any]) -> None:
+    async def _write(
+        self, message: dict[str, Any], *, enqueued: list[bool] | None = None
+    ) -> None:
         process = self._process
         if process is None or process.stdin is None:
             raise LaneEngineError("lane engine is not running")
         data = (json.dumps(message) + "\n").encode()
         async with self._write_lock:
             process.stdin.write(data)
+            if enqueued is not None:
+                enqueued.append(True)
             await process.stdin.drain()
 
     async def _read(self) -> None:
@@ -260,7 +281,16 @@ class LaneEngineAdapter:
             self._fail_all(f"lane engine protocol error: {error!r}")
             await self._kill()
             return
-        code = await process.wait()
+        # End of output: no outcome can follow. Wait briefly for the exit
+        # code, then fail every waiting session whether or not it came.
+        try:
+            code = await asyncio.wait_for(
+                process.wait(), timeout=EXIT_AFTER_EOF_S
+            )
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+            self._fail_all("lane engine closed its output and is still running")
+            await self._kill()
+            return
         self._fail_all(f"lane engine exited with code {code}")
 
     def _reader_ended(self, task: asyncio.Task[None]) -> None:

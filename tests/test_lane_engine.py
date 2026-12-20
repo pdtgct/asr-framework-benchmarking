@@ -30,6 +30,7 @@ from asrbench.adapters.lane_engine import (  # noqa: E402
     EXPECTED_CLOCK,
     PROTOCOL,
     LaneEngineAdapter,
+    LaneEngineError,
     _hello_refusal,
 )
 from asrbench.adapters.realtime_ws import RealtimeWebSocketAdapter  # noqa: E402
@@ -153,6 +154,104 @@ def test_engine_refuses_native_8k_itself(tmp_path: Path) -> None:
     assert outcome.error_detail == (
         "ConfigError: realtime-ws sends only 16000 Hz, not 8000"
     )
+
+
+def test_aiohttp_refuses_8k_without_connecting(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3, 8_000)
+
+    async def body(fake: FakeRealtime) -> SessionOutcome:
+        client = RealtimeWebSocketAdapter.owning_session()
+        try:
+            return await client.run(_request(fake.url, clip, rate=8_000))
+        finally:
+            await client.aclose()
+
+    outcome = _serve_with(body)
+    assert outcome.error_detail == (
+        "ConfigError: realtime-ws sends only 16000 Hz, not 8000"
+    )
+    assert _LAST_FAKE.connections == []
+
+
+def _fake_engine(directory: Path, after_session: str) -> Path:
+    """Return a stand-in engine that answers ``hello`` correctly.
+
+    It reads one session line, then runs ``after_session``.
+    """
+    script = directory / "fake-engine.py"
+    hello = (
+        f"{{'op': 'hello', 'protocol': {PROTOCOL}, 'clock': {EXPECTED_CLOCK!r},"
+        " 'now_s': time.monotonic(), 'version': 'fake'}"
+    )
+    script.write_text(
+        "import json, os, sys, time\n"
+        "sys.stdin.readline()\n"
+        f"print(json.dumps({hello}), flush=True)\n"
+        "sys.stdin.readline()\n"
+        f"{after_session}\n"
+    )
+    wrapper = directory / "fake-engine"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_cancel_reaches_the_engine_once_the_line_is_buffered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A full pipe holds ``drain``; the session line is already buffered, so a
+    # cancel at that point must still reach the engine.
+    monkeypatch.setattr(
+        "asrbench.adapters.lane_engine.CANCEL_ACK_TIMEOUT_S", 0.2
+    )
+    sent: list[str] = []
+
+    class Stalled(LaneEngineAdapter):
+        async def _write(
+            self, message: dict[str, Any], *, enqueued: list[bool] | None = None
+        ) -> None:
+            sent.append(str(message["op"]))
+            if enqueued is not None:
+                enqueued.append(True)
+            if message["op"] == "session":
+                await asyncio.Event().wait()
+
+    async def main() -> None:
+        engine = Stalled("unused")
+        engine._started = True
+        task = asyncio.create_task(
+            engine.run(_request("ws://unused", tmp_path / "unused.wav"))
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert sent == ["session", "cancel"]
+
+
+def test_engine_output_closed_while_running_fails_promptly(
+    tmp_path: Path,
+) -> None:
+    binary = _fake_engine(tmp_path, "os.close(1)\ntime.sleep(30)")
+    clip = _clip(tmp_path, 0.3)
+
+    async def main() -> tuple[BaseException | None, float]:
+        engine = LaneEngineAdapter(str(binary))
+        await engine.start()
+        started = time.monotonic()
+        try:
+            await engine.run(_request("ws://unused", clip))
+        except LaneEngineError as error:
+            return error, time.monotonic() - started
+        finally:
+            await engine.aclose()
+        return None, time.monotonic() - started
+
+    error, elapsed = asyncio.run(main())
+    assert error is not None and "still running" in str(error)
+    assert elapsed < 3.0
 
 
 # Fields that hold times or client-specific residue. Everything else must
