@@ -212,3 +212,8 @@ class SessionOutcome:
     #: one and name the derivation. See
     #: :data:`asrbench.definitions.AUDIO_CLOCK_ORIGIN_DEFINITION`.
     audio_clock_origin_s: float | None = None
+    #: Client-monotonic time just before the runner called the adapter.
+    #: The runner writes it. ``None`` means the runner did not.
+    runner_started_s: float | None = None
+    #: Client-monotonic time just after the adapter returned or failed.
+    runner_ended_s: float | None = None

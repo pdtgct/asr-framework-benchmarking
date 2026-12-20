@@ -42,6 +42,7 @@ _ACROSS = (
     ("streaming_rtfx", "streaming_rtfx", "value"),
     ("offline_rtfx", "offline_rtfx", "value"),
     ("goodput_per_second", "goodput", "per_second"),
+    ("achieved_concurrency_mean", "achieved_concurrency", "mean"),
 )
 _WER_SUMS = (
     "substitutions",
@@ -144,6 +145,7 @@ def reduce_trial(
     warmup_excluded: int,
     span_pooling: str = "measured_cell",
     wer: dict[str, Any] | None = None,
+    window_s: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Reduce one trial's measured outcomes.
 
@@ -160,6 +162,9 @@ def reduce_trial(
         span_pooling: ``measured_cell`` or ``sum_of_trial_spans``.
         wer: Precomputed WER block. The pooled reduction passes the
             concatenation of trial rows so utterances are not scored twice.
+        window_s: The measured trial window ``(start, end)`` on the
+            client monotonic clock, for achieved concurrency. ``None``
+            reports it unavailable.
 
     Returns:
         A JSON-ish reduction. Unavailable metrics are present and null,
@@ -299,6 +304,12 @@ def reduce_trial(
         "chunk_latency_s": chunk_latency,
         "server_audio_rtfx": server_audio_rtfx,
         "pacing_fidelity": pacing_fidelity,
+        "achieved_concurrency": _achieved_concurrency(
+            outcomes,
+            lanes=lanes,
+            window_s=window_s,
+            pooled=span_pooling != "measured_cell",
+        ),
         "wer": wer,
         "streaming_rtfx": rtfx["streaming_rtfx"],
         "offline_rtfx": rtfx["offline_rtfx"],
@@ -1445,6 +1456,84 @@ def _pacing_fidelity(
         "n_samples": len(lags),
         "population_definition": d.POPULATION_DEFINITION,
     }
+
+
+def _achieved_concurrency(
+    outcomes: list[SessionOutcome],
+    *,
+    lanes: int,
+    window_s: tuple[float, float] | None,
+    pooled: bool,
+) -> dict[str, Any]:
+    """Count open sessions over the trial window.
+
+    See :data:`asrbench.definitions.ACHIEVED_CONCURRENCY_DEFINITION`.
+    """
+    block: dict[str, Any] = {
+        "name": "achieved_concurrency",
+        "clock": d.ACHIEVED_CONCURRENCY_CLOCK,
+        "definition": d.ACHIEVED_CONCURRENCY_DEFINITION,
+        "offered_lanes": lanes,
+        "window_s": None,
+        "mean": None,
+        "peak": None,
+        "full_fraction": None,
+        "n_with_interval": 0,
+        "n_without_interval": 0,
+        "n_total": len(outcomes),
+        "population_definition": d.POPULATION_DEFINITION,
+    }
+    if pooled or window_s is None:
+        block["availability"] = "unavailable"
+        block["reason"] = (
+            d.ACHIEVED_CONCURRENCY_POOLED_REASON
+            if pooled
+            else d.ACHIEVED_CONCURRENCY_UNAVAILABLE_REASON
+        )
+        return block
+    start, end = window_s
+    width = end - start
+    events: list[tuple[float, int]] = []
+    without = 0
+    for outcome in outcomes:
+        opened = outcome.runner_started_s
+        closed = outcome.runner_ended_s
+        if opened is None or closed is None or closed < opened:
+            without += 1
+            continue
+        lower = max(opened, start)
+        upper = min(closed, end)
+        if upper > lower:
+            # -1 sorts before +1 at one instant: the end counts first.
+            events.append((lower, 1))
+            events.append((upper, -1))
+    events.sort()
+    open_count = 0
+    peak = 0
+    area = 0.0
+    full = 0.0
+    last = start
+    for when, delta in events:
+        span = when - last
+        area += open_count * span
+        if open_count >= lanes:
+            full += span
+        last = when
+        open_count += delta
+        peak = max(peak, open_count)
+    block.update(
+        {
+            "availability": "measured" if width > 0 else "unavailable",
+            "reason": None,
+            "window_s": [start, end],
+            "mean": area / width if width > 0 else None,
+            "peak": peak,
+            "full_fraction": full / width if width > 0 else None,
+            "n_with_interval": len(outcomes) - without,
+            "n_without_interval": without,
+        }
+    )
+    return block
 
 
 def _clocks_are_simulated(outcomes: list[SessionOutcome]) -> bool:

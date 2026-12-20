@@ -39,6 +39,11 @@ extraction.
 the receipt, reducers, reporters, comparison, the mock preset, and the generated
 schema reference are in the tree. Step 3 — a second public transport — is next.
 
+**A second `realtime-ws` client.** The Rust lane engine (`rust/asrbench-load`,
+[`lane-engine.md`](lane-engine.md)) runs sessions for the Python runner over a JSON-lines
+protocol. Measurement semantics 7 puts both `realtime-ws` clients on one absolute pacing
+schedule, records their send trace, and adds achieved concurrency.
+
 **Step 0 is in this repository.** Scaffold, licence and attribution, corpus policy,
 the stdlib-only boundary test, CI on Python 3.10 and 3.12, and the agent instruction
 files.

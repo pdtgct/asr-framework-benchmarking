@@ -58,7 +58,7 @@ def test_row_is_comparable_with_one_response_per_chunk(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     receipt = _run(tmp_path, "per-chunk-final-last", "--lanes", "2")
-    assert receipt["schema_version"] == "asrbench-receipt/6"
+    assert receipt["schema_version"] == "asrbench-receipt/7"
     row = nvidia_streaming_row(receipt, "r.json")
     assert row["streams"] == 2
     assert row["chunk_ms"] == 160
