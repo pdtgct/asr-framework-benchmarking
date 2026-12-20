@@ -11,6 +11,7 @@ against one scripted server and compare outcomes session by session.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import signal
@@ -196,29 +197,103 @@ def _fake_engine(directory: Path, after_session: str) -> Path:
     return wrapper
 
 
-def test_cancel_reaches_the_engine_once_the_line_is_buffered(
+class _StalledPipe:
+    """A stand-in for the engine's stdin whose ``drain`` never returns."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def write(self, data: bytes) -> None:
+        self.lines.append(data.decode())
+
+    async def drain(self) -> None:
+        await asyncio.Event().wait()
+
+
+class _StandIn:
+    """A stand-in process: a stalled stdin; ``kill`` records itself."""
+
+    def __init__(self) -> None:
+        self.stdin = _StalledPipe()
+        self.returncode: int | None = None
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    async def wait(self) -> int:
+        return self.returncode or 0
+
+
+def _stalled_engine() -> tuple[LaneEngineAdapter, _StandIn]:
+    engine = LaneEngineAdapter("unused")
+    process = _StandIn()
+    engine._process = process  # type: ignore[assignment]
+    engine._started = True
+    return engine, process
+
+
+def _ops(process: _StandIn) -> list[str]:
+    import json as _json
+
+    return [_json.loads(line)["op"] for line in process.stdin.lines]
+
+
+def test_an_undeliverable_cancel_ends_the_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A full pipe holds ``drain``; the session line is already buffered, so a
-    # cancel at that point must still reach the engine.
+    # Session A's line is buffered and its drain holds the write lock on a
+    # full pipe. Session B waits for the lock. Cancelling A frees the lock,
+    # B takes it and stalls in turn, so A's cancel cannot be written within
+    # the bound: the adapter ends the engine rather than leave A running.
     monkeypatch.setattr(
         "asrbench.adapters.lane_engine.CANCEL_ACK_TIMEOUT_S", 0.2
     )
-    sent: list[str] = []
 
-    class Stalled(LaneEngineAdapter):
-        async def _write(
-            self, message: dict[str, Any], *, enqueued: list[bool] | None = None
-        ) -> None:
-            sent.append(str(message["op"]))
-            if enqueued is not None:
-                enqueued.append(True)
-            if message["op"] == "session":
-                await asyncio.Event().wait()
+    async def main() -> tuple[LaneEngineAdapter, _StandIn]:
+        engine, process = _stalled_engine()
+        clip = tmp_path / "unused.wav"
+        first = asyncio.create_task(
+            engine.run(_request("ws://unused", clip, label="a"))
+        )
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(
+            engine.run(_request("ws://unused", clip, label="b"))
+        )
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second.cancel()
+        with contextlib.suppress(BaseException):
+            await second
+        return engine, process
 
-    async def main() -> None:
-        engine = Stalled("unused")
-        engine._started = True
+    engine, process = asyncio.run(main())
+    assert _ops(process)[:2] == ["session", "session"]
+    assert "cancel" not in _ops(process)[:2]
+    assert process.returncode == -9
+    assert engine._dead == "lane engine did not accept a cancel"
+
+
+def test_cancel_is_written_after_a_buffered_line_when_the_pipe_frees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "asrbench.adapters.lane_engine.CANCEL_ACK_TIMEOUT_S", 0.2
+    )
+
+    async def main() -> _StandIn:
+        engine, process = _stalled_engine()
+        drained = asyncio.Event()
+        calls = 0
+
+        async def drain() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await drained.wait()
+
+        process.stdin.drain = drain  # type: ignore[method-assign]
         task = asyncio.create_task(
             engine.run(_request("ws://unused", tmp_path / "unused.wav"))
         )
@@ -226,9 +301,13 @@ def test_cancel_reaches_the_engine_once_the_line_is_buffered(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        return process
 
-    asyncio.run(main())
-    assert sent == ["session", "cancel"]
+    process = asyncio.run(main())
+    # The cancelled drain released the lock; the cancel line followed, and
+    # no outcome came, so the bound expired without ending the engine.
+    assert _ops(process) == ["session", "cancel"]
+    assert process.returncode is None
 
 
 def test_engine_output_closed_while_running_fails_promptly(

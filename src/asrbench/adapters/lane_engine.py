@@ -113,6 +113,12 @@ class LaneEngineAdapter:
             except ConfigError as error:
                 self._start_error = error
                 raise
+            except BaseException:
+                # Cancelled or broken during ``hello``: reap the child, so a
+                # later start launches a fresh one instead of orphaning it.
+                await self._kill()
+                self._process = None
+                raise
             self._started = True
 
     async def _launch(self) -> None:
@@ -141,6 +147,9 @@ class LaneEngineAdapter:
             raise ConfigError(
                 f"lane engine hello unreadable: {line!r}"
             ) from error
+        if not isinstance(reply, dict):
+            await self._kill()
+            raise ConfigError(f"lane engine hello is not an object: {line!r}")
         refusal = _hello_refusal(reply, before, after)
         if refusal is not None:
             await self._kill()
@@ -198,11 +207,18 @@ class LaneEngineAdapter:
             # One bound covers the write and the wait, and the timeout
             # cancels both: nothing outlives this handler.
             if written:
+                cancel_sent: list[bool] = []
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
-                        self._cancel_and_wait(label, future),
+                        self._cancel_and_wait(label, future, cancel_sent),
                         timeout=CANCEL_ACK_TIMEOUT_S,
                     )
+                if not cancel_sent:
+                    # The pipe stayed full: the session would run on with
+                    # no way to stop it while the lane is reused. End the
+                    # engine, which fails every session it holds.
+                    self._fail_all("lane engine did not accept a cancel")
+                    await self._kill()
             raise
         except (BrokenPipeError, ConnectionResetError) as error:
             self._fail_all(f"lane engine pipe closed: {error}")
@@ -215,10 +231,14 @@ class LaneEngineAdapter:
                 task.cancel()
 
     async def _cancel_and_wait(
-        self, label: str, future: asyncio.Future[SessionOutcome]
+        self,
+        label: str,
+        future: asyncio.Future[SessionOutcome],
+        sent: list[bool],
     ) -> None:
         await self._write(
-            {"op": "cancel", "label": label, "reason": "cancelled"}
+            {"op": "cancel", "label": label, "reason": "cancelled"},
+            enqueued=sent,
         )
         await future
 

@@ -81,8 +81,11 @@ Dispatch rules:
   the barrier wait, while streaming, or while waiting for the final. The engine closes
   the socket and emits the session's `outcome`.
 - When the runner cancels `adapter.run` (the hang guard in `runner._session`), the
-  adapter writes `cancel`, waits up to `CANCEL_ACK_TIMEOUT_S` (5 s), shielded, for that
-  label's `outcome`, discards it, and re-raises the cancellation. The next session on
+  adapter writes `cancel`, waits up to `CANCEL_ACK_TIMEOUT_S` (5 s) for that label's
+  `outcome`, discards it, and re-raises the cancellation. One bound covers writing
+  `cancel` and the wait. If the pipe stays full and `cancel` cannot be written within the
+  bound, the adapter fails every waiting session and kills the engine, because the
+  session would otherwise run on while the lane is reused. The next session on
   that lane therefore starts only after the engine sent a Close frame (code 1000) on the previous socket, or after
   `CANCEL_ACK_TIMEOUT_S`.
 - An `outcome` for a label with no waiting `run` is counted in the adapter's
@@ -102,10 +105,14 @@ Dispatch rules:
   still running, in which case the adapter kills it. Every later `run` does the same
   without writing.
 - **Session task failure.** A session task that panics publishes no outcome; the engine
-  answers its label with `error`, which fails that session.
-- **Close frame.** The engine bounds the Close frame by 1 s. If sending it fails, the
-  outcome's `protocol_extras` carries `close_frame_error`, and the engine still drops both
-  halves of the socket, so the TCP connection ends before the outcome is written.
+  answers its label with `error`, which fails that session. Closing that session's socket
+  is best effort and may follow the `error` line.
+- **Close frame.** The engine bounds the Close frame by 1 s. Sending it fails when the
+  socket's send buffer is full; a plain close would then queue the FIN behind the buffered
+  audio, and the server could read this stream after the lane's next session opened.
+  The engine therefore sets a zero linger on the socket before dropping it, so the server
+  receives a reset at once, and the outcome's `protocol_extras` carries
+  `close_frame_error`. The outcome is not withheld.
 - **Python exit.** End of file on the engine's standard input is `shutdown`: the engine
   cancels every open session, so no load continues against the server.
 - **Close.** `aclose` writes `shutdown` within `SHUTDOWN_WRITE_TIMEOUT_S` (2 s), waits up

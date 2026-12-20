@@ -139,7 +139,7 @@ uv pip install -e ".[dev]"
 The lane engine needs a Rust toolchain (`rust/rust-toolchain.toml` pins it):
 
 ```bash
-cargo build --release --manifest-path rust/Cargo.toml
+(cd rust && cargo build --release)   # inside rust/, rustup applies the pinned toolchain
 export PATH="$PWD/rust/target/release:$PATH"   # or set transport_options.lane_engine_bin
 ```
 

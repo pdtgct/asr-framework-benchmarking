@@ -188,11 +188,11 @@ fn reap(
             task_labels.remove(&id);
         }
         Err(error) => {
-            if let Some(label) = task_labels.remove(&error.id())
-                && controls.remove(&label).is_some()
-            {
-                let detail = format!("session task failed: {error}");
-                let _ = lines_tx.send(protocol::error_line(Some(&label), &detail));
+            if let Some(label) = task_labels.remove(&error.id()) {
+                if controls.remove(&label).is_some() {
+                    let detail = format!("session task failed: {error}");
+                    let _ = lines_tx.send(protocol::error_line(Some(&label), &detail));
+                }
             }
         }
     }

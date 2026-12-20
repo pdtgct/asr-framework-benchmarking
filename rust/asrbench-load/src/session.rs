@@ -19,6 +19,7 @@
 //! the aiohttp reader stops, and a non-string `text` is stored as its JSON
 //! rendering where the aiohttp client stores the object.
 
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +75,8 @@ type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 struct Socket {
     sink: Option<Sink>,
     reader: Option<ReaderTask>,
+    /// The TCP socket's descriptor, valid while either half is alive.
+    fd: Option<RawFd>,
 }
 
 /// The socket's reader task, aborted when dropped, so that no path leaves it
@@ -172,9 +175,9 @@ pub async fn run(
     };
     // `drive` is dropped by now. Send a Close frame, then join the reader,
     // before the outcome leaves this function.
-    let (sink, reader) = {
+    let (sink, reader, fd) = {
         let mut socket = socket.lock().await;
-        (socket.sink.take(), socket.reader.take())
+        (socket.sink.take(), socket.reader.take(), socket.fd.take())
     };
     if let Some(mut sink) = sink {
         // Code 1000 (normal closure), as aiohttp's client sends.
@@ -191,10 +194,15 @@ pub async fn run(
             Ok(Err(error)) => Some(format!("WebSocketError: {error}")),
             Err(_) => Some(format!("TimeoutError: after {CLOSE_TIMEOUT:?}")),
         };
-        // Without a Close frame the connection still closes: the sink is
-        // dropped here and the stream half with the reader below, so the
-        // server sees the TCP connection end before the outcome leaves.
+        // A Close frame fails or times out when the send buffer is full. A
+        // plain close would queue the FIN behind the buffered audio, so the
+        // server could still be reading this stream after the lane's next
+        // session opens. A zero linger makes the drop below send a reset,
+        // which ends the connection at once.
         if let Some(detail) = failure {
+            if let Some(fd) = fd {
+                reset_on_close(fd);
+            }
             shared
                 .lock()
                 .unwrap()
@@ -256,6 +264,10 @@ async fn drive(
     let (ws, _) = tokio_tungstenite::connect_async(request.endpoint_url.as_str())
         .await
         .map_err(|e| format!("WebSocketError: {e}"))?;
+    let fd = match ws.get_ref() {
+        MaybeTlsStream::Plain(tcp) => Some(tcp.as_raw_fd()),
+        _ => None,
+    };
     let (sink, mut stream) = ws.split();
     let (flags_tx, mut flags) = watch::channel(Flags::default());
 
@@ -355,6 +367,7 @@ async fn drive(
         let mut socket = socket.lock().await;
         socket.sink = Some(sink);
         socket.reader = Some(reader);
+        socket.fd = fd;
     }
 
     let mut update = json!({"type": "session.update", "model": request.model});
@@ -478,6 +491,26 @@ async fn send(socket: &SharedSocket, payload: &Value) -> Result<(), String> {
     sink.send(Message::Text(payload.to_string().into()))
         .await
         .map_err(|e| format!("WebSocketError: {e}"))
+}
+
+/// Set a zero linger on `fd`, so that closing it sends a reset instead of
+/// queueing a FIN behind unsent data. The caller still owns `fd`.
+fn reset_on_close(fd: RawFd) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: `fd` is an open socket owned by a live half of this session's
+    // stream, and `linger` outlives the call.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&linger as *const libc::linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
 }
 
 #[cfg(test)]
