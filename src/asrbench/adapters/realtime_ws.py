@@ -273,13 +273,18 @@ class RealtimeWebSocketAdapter:
                                 if not updated.is_set():
                                     handshake_complete.set()
                                 markers = extras.get("markers", {})
-                                if "session_update_assumed_at" in markers:
-                                    # An error after an assumed update
-                                    # withdraws it.
+                                if (
+                                    "session_update_assumed_at" in markers
+                                    and outcome.interim_count == 0
+                                ):
+                                    # An error after an assumed update and
+                                    # before any delta withdraws it. The
+                                    # first rejection keeps its time.
                                     outcome.configured = False
-                                    markers[
-                                        "session_update_rejected_after_grace_at"
-                                    ] = utc_timestamp()
+                                    markers.setdefault(
+                                        "session_update_rejected_after_grace_at",
+                                        utc_timestamp(),
+                                    )
                     finally:
                         if (
                             not updated.is_set()
@@ -399,7 +404,9 @@ class RealtimeWebSocketAdapter:
                             "session_update_assumed_at"
                         ] = utc_timestamp()
                         updated.set()
-                    else:
+                    elif not updated.is_set():
+                        # A session.updated that lands in the timeout's
+                        # loop turn is an acceptance, not a timeout.
                         extras["timed_out"] = True
                         extras["exception"] = (
                             "TimeoutError: session.updated was not received"
@@ -432,6 +439,13 @@ class RealtimeWebSocketAdapter:
                         return outcome
                     extras.setdefault("markers", {}).update(released)
                     _progress(progress_callback, label, "barrier.released")
+                if not outcome.configured:
+                    # A late rejection withdrew the assumed update while
+                    # the session waited: do not start streaming.
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                    _mirror_failure(outcome)
+                    return outcome
 
                 if request.lifecycle in ("full", "disconnect", "abort"):
                     # The non-final commit is what starts generation.

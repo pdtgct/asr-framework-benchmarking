@@ -347,13 +347,22 @@ async fn drive(
                     if !flags_tx.borrow().updated {
                         flags_tx.send_modify(|f| f.handshake_complete = true);
                     }
-                    if state.outcome.has_marker("session_update_assumed_at") {
-                        // An error after an assumed update withdraws it.
+                    if state.outcome.has_marker("session_update_assumed_at")
+                        && state.outcome.interim_count == 0
+                    {
+                        // An error after an assumed update and before any
+                        // delta withdraws it. The first rejection keeps its
+                        // time.
                         state.outcome.configured = false;
-                        state.outcome.marker(
-                            "session_update_rejected_after_grace_at",
-                            Value::String(utc_timestamp()),
-                        );
+                        if !state
+                            .outcome
+                            .has_marker("session_update_rejected_after_grace_at")
+                        {
+                            state.outcome.marker(
+                                "session_update_rejected_after_grace_at",
+                                Value::String(utc_timestamp()),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -423,7 +432,9 @@ async fn drive(
                 .outcome
                 .marker("session_update_assumed_at", Value::String(utc_timestamp()));
             assumed = true;
-        } else {
+        } else if !flags.borrow().updated {
+            // A `session.updated` that lands after the timeout fired is an
+            // acceptance, not a timeout.
             state
                 .outcome
                 .protocol_extras
@@ -449,6 +460,11 @@ async fn drive(
         for (key, value) in markers {
             state.outcome.marker(&key, value);
         }
+    }
+    if !shared.lock().unwrap().outcome.configured {
+        // A late rejection withdrew the assumed update while the session
+        // waited: do not start streaming.
+        return Ok(());
     }
 
     // The non-final commit is what starts generation.

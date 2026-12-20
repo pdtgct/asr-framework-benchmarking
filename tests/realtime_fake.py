@@ -35,7 +35,7 @@ from aiohttp import WSMsgType, web
 
 DELTA_EVERY = 2
 SLOW_DONE_S = 0.4
-LATE_ERROR_S = 0.25
+LATE_ERROR_S = 0.4
 CLOSE_AFTER = 3
 
 
@@ -97,6 +97,7 @@ class FakeRealtime:
         await socket.send_str(json.dumps({"type": "session.created"}))
         started = False
         appends = 0
+        late_error: asyncio.Task[None] | None = None
         try:
             async for message in socket:
                 if message.type is not WSMsgType.TEXT:
@@ -123,15 +124,10 @@ class FakeRealtime:
                             json.dumps({"type": "session.updated"})
                         )
                     if record.model == "no-update-late-error":
-                        await asyncio.sleep(LATE_ERROR_S)
-                        await socket.send_str(
-                            json.dumps(
-                                {
-                                    "type": "error",
-                                    "error": "late",
-                                    "code": "late_rejection",
-                                }
-                            )
+                        # A task, so the handler keeps reading appends
+                        # and sending deltas while the error waits.
+                        late_error = asyncio.create_task(
+                            _send_late_error(socket)
                         )
                 elif kind == "input_audio_buffer.commit":
                     if not event.get("final"):
@@ -167,10 +163,23 @@ class FakeRealtime:
                         )
                         await asyncio.sleep(0)
         finally:
+            if late_error is not None:
+                late_error.cancel()
+                await asyncio.gather(late_error, return_exceptions=True)
             record.closed_at = time.monotonic()
             record.close_code = socket.close_code
             await socket.close()
         return socket
+
+
+async def _send_late_error(socket: web.WebSocketResponse) -> None:
+    await asyncio.sleep(LATE_ERROR_S)
+    if not socket.closed:
+        await socket.send_str(
+            json.dumps(
+                {"type": "error", "error": "late", "code": "late_rejection"}
+            )
+        )
 
 
 def _kind(event: dict[str, object]) -> str:

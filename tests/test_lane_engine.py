@@ -44,7 +44,7 @@ from asrbench.identity import (  # noqa: E402
 from asrbench.outcome import SessionOutcome, SessionRequest  # noqa: E402
 from asrbench.reducers import _achieved_concurrency  # noqa: E402
 from asrbench.runner import CohortBarrier, run_benchmark  # noqa: E402
-from tests.realtime_fake import FakeRealtime  # noqa: E402
+from tests.realtime_fake import LATE_ERROR_S, FakeRealtime  # noqa: E402
 
 _REPO = Path(__file__).parents[1]
 _RATE = 16_000
@@ -608,8 +608,60 @@ def test_ack_none_waits_the_grace_before_streaming(tmp_path: Path) -> None:
     left, right, opened = _serve(body)
     for outcome, opened_at in zip((left, right), opened, strict=True):
         assert outcome.configured and outcome.transcript
-        assert outcome.chunk_send_times_s
-        assert outcome.chunk_send_times_s[0] - opened_at >= _GRACE_S
+        # The audio clock starts at the start commit, before any pacing
+        # delay, so this measures the grace alone.
+        assert outcome.audio_clock_origin_s is not None
+        assert outcome.audio_clock_origin_s - opened_at >= _GRACE_S
+
+
+class _HeldBarrier:
+    """Releases every waiter after ``hold_s``, as a slow cohort would."""
+
+    def __init__(self, hold_s: float) -> None:
+        self._hold_s = hold_s
+
+    async def wait(self, label: str) -> dict[str, str]:
+        await asyncio.sleep(self._hold_s)
+        return {}
+
+
+@needs_engine
+def test_ack_none_does_not_stream_after_a_rejection_during_the_barrier(
+    tmp_path: Path,
+) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(
+            fake.url, clip, model="no-update-late-error", timeout_s=2.0
+        )
+        outcomes = []
+        aio = RealtimeWebSocketAdapter.owning_session(
+            session_ack="none", session_ack_grace_s=_GRACE_S
+        )
+        engine = LaneEngineAdapter(
+            str(_BINARY), session_ack="none", session_ack_grace_s=_GRACE_S
+        )
+        await engine.start()
+        try:
+            for adapter in (aio, engine):
+                # The rejection lands LATE_ERROR_S after the update; the
+                # barrier releases well after it.
+                held = _HeldBarrier(LATE_ERROR_S + 0.3)
+                outcome = await adapter.run(request, admission_barrier=held)
+                outcomes.append((outcome, list(fake.connections[-1].kinds)))
+        finally:
+            await aio.aclose()
+            await engine.aclose()
+        return outcomes
+
+    for outcome, kinds in _serve(body):
+        markers = outcome.protocol_extras.get("markers", {})
+        assert "session_update_assumed_at" in markers
+        assert "session_update_rejected_after_grace_at" in markers
+        assert not outcome.configured
+        assert outcome.protocol_errors
+        assert kinds == ["session.update"]
 
 
 # -- engine tier ----------------------------------------------------------
@@ -684,8 +736,14 @@ def test_engine_matches_aiohttp_session_by_session(
                 outcome.protocol_extras.get("exception")
             )
         if model == "no-update-late-error" and ack == "none":
-            assert "session_update_rejected_after_grace_at" in markers
-            assert not outcome.configured
+            # The error lands after the first delta: the server took the
+            # update, so the error does not withdraw it.
+            assert outcome.interim_count > 0
+            assert "session_update_rejected_after_grace_at" not in markers
+            assert outcome.configured
+        if model == "no-update-slow-done" and ack == "none":
+            assert outcome.transcript
+            assert not outcome.protocol_extras.get("timed_out")
     if left.final_latency_s is not None:
         assert right.final_latency_s is not None
         assert abs(right.final_latency_s - left.final_latency_s) < 0.05
