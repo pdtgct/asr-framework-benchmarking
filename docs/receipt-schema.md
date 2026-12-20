@@ -3,7 +3,7 @@
 Generated from `asrbench.schema_doc`. Do not edit by hand.
 Regenerate with `uv run python -m asrbench.schema_doc`.
 
-Schema version: `asrbench-receipt/6`
+Schema version: `asrbench-receipt/7`
 
 Clock and definition strings below are the constants the receipt
 writes. Where `docs/metrics.md` and a constant disagree, the
@@ -88,6 +88,10 @@ compared and reported; a mismatch does not refuse:
 
 | Name | Value |
 | --- | --- |
+| `ACHIEVED_CONCURRENCY_CLOCK` | client_monotonic/runner_session_interval |
+| `ACHIEVED_CONCURRENCY_DEFINITION` | Open sessions over the measured trial window [span start, span end), warmup excluded. A session is open on the half-open interval [runner_started_s, runner_ended_s): from just before the runner calls the adapter to just after the adapter returns or fails, so a timed-out or errored session holds its interval like any other. An end and a start at the same instant count the end first. mean is the summed open time inside the window divided by the window; peak is the largest open count; full_fraction is the fraction of the window with at least lanes sessions open. A session without both stamps, or whose end precedes its start, is counted in n_without_interval and contributes nothing. |
+| `ACHIEVED_CONCURRENCY_POOLED_REASON` | window_is_per_trial |
+| `ACHIEVED_CONCURRENCY_UNAVAILABLE_REASON` | no_trial_window |
 | `AGGREGATE_RTFX_CLOCK` | client_monotonic/benchmark_wall_span |
 | `AGGREGATE_RTFX_DEFINITION` | Sum of offered audio seconds over every measured session, including sessions that produced no transcript, divided by the benchmark wall span from the first stream start to the last stream finish. Under real-time pacing this tracks stream count: a concurrency measure, not a speedup. successful_audio_s is reported beside the ratio. streaming_rtfx is the productive-audio ratio on the cell span and is not this number. |
 | `AUDIO_CLOCK_ORIGIN_DEFINITION` | Audio t=0 on the client monotonic clock: audio offset a was capturable at origin + a. riva-grpc records its pacing schedule origin (schedule_origin). An outcome without one derives it: a paced session uses first-audio-sent minus the first chunk's duration, since a paced chunk is sent once it could have been captured (first_send_minus_first_chunk); an unpaced session uses first-audio-sent (first_send). Frontier lag, word latency, and pacing fidelity all use it, and each block counts which source every session used. |
@@ -159,7 +163,7 @@ compared and reported; a mismatch does not refuse:
 | `LOOKAHEAD_IDENTITY_DEFINITION` | An operating point is identified by lookahead frame count. The millisecond label is carried beside it and is not identity, because vendors disagree on that convention by one frame. Policy client_declared uses the frame count the workload requested. Policy server_reported_when_present uses a server-reported frame count when an outcome carries one; none do yet, so the client count is used and server_reported_lookahead_frames is null. The policy name is warn-only until an adapter reports a frame count, so naming the unused policy does not refuse a comparison. |
 | `LOOKAHEAD_IDENTITY_SERVER_REPORTED` | server_reported_when_present |
 | `MANIFEST_DIGEST_DEFINITION` | sha256 over canonical JSON of the manifest schema, its language, and per clip in manifest order the clip id, the sha256 of its PCM16 payload, and the sha256 of its UTF-8 reference text. Paths, notes, and provenance are not covered. Part of the workload fingerprint: a changed clip, a changed reference, or a reordered manifest is different offered work. |
-| `MEASUREMENT_SEMANTICS_VERSION` | 6 |
+| `MEASUREMENT_SEMANTICS_VERSION` | 7 |
 | `MODE_IS_OFFLINE_REASON` | mode_is_offline |
 | `MODE_OFFLINE` | offline |
 | `MODE_STREAMING` | streaming |
@@ -192,6 +196,8 @@ compared and reported; a mismatch does not refuse:
 | `PRECISION_RECORD_DEFINITION` | precision is recorded under the NVIDIA names FP32, FP16, FP8, and INT8, joined with + when mixed, plus an optional tf32 flag. It is shown beside a comparison and is not a comparison key. No further precision rule is applied. |
 | `PREFIX_VIOLATION_DEFINITION` | Count of prefix checks that fail, with no normalization. Each recorded interim is checked against the next interim, and each recorded interim is checked against the final. One interim can contribute twice. An interim count without interim text is not this measure. |
 | `PRODUCTIVE_DEFINITION` | A measured session that was configured, received a non-empty final transcript, and was not timed out and not errored. |
+| `REALTIME_PACING_SCHEDULE` | absolute_from_stream_start |
+| `REALTIME_PACING_SCHEDULE_DEFINITION` | realtime-ws paces against an absolute schedule from stream start, with either client: stream start is taken after the cohort barrier release and the non-final start commit; chunk i is sent no earlier than stream start plus i times chunk_ms plus the duration of chunk i; the final commit is sent immediately after the last chunk. Before measurement semantics 7 the aiohttp client slept chunk_ms after every chunk, the last included, so its finalization included one client sleep. |
 | `RESPONSE_LATENCY_CLOCK` | client_monotonic/latest_audio_append_to_nonempty_transcription_delta |
 | `RESPONSE_LATENCY_DEFINITION` | Seconds from the most recent audio transmitted to each non-empty interim, on one client monotonic clock. One sample per response, not per stream. Not TTFS. Client and server clocks are never subtracted. |
 | `REVISION_RATE_DEFINITION` | Revised whitespace tokens divided by newly emitted whitespace tokens. The first interim contributes every token; each later interim contributes only tokens past the common token prefix of the previous interim. A revised token falls outside the common token prefix of the following interim, or of the final for the last interim. Not a word error rate. Cross-cadence transcript agreement is not this metric and is not a pass condition. |
@@ -214,7 +220,7 @@ compared and reported; a mismatch does not refuse:
 | `RTFX_VALIDITY_UNPACED` | unpaced |
 | `RTFX_VALIDITY_UNQUALIFIED` | pacing_fidelity_unavailable |
 | `RUNNER_HANG_GUARD_DEFINITION` | The runner hang guard waits twice timeout_s, plus one timeout_s for the cohort barrier, plus the clip duration when pacing, plus 0.25 seconds. realtime-ws may spend timeout_s waiting for session.updated and timeout_s again waiting for the final, and a peer may spend timeout_s at the barrier on the slowest handshake. The adapter owns each timeout_s and may return a partial outcome. The guard replaces the outcome only when the adapter does not return. |
-| `SCHEMA_VERSION` | asrbench-receipt/6 |
+| `SCHEMA_VERSION` | asrbench-receipt/7 |
 | `SDI_DEFINITION` | Alignment substitutions, deletions, and insertions counted separately from deletions_from_missing_transcript. The backtrace is deterministic: on a cost tie it prefers a substitution, then a deletion, then an insertion. |
 | `SERVER_AUDIO_RTFX_CLOCK` | client_monotonic/benchmark_wall_span |
 | `SERVER_AUDIO_RTFX_DEFINITION` | Offline only. Sum over completed requests of the server's audio_processed on the last result of each response, divided by the benchmark wall span: riva_asr_client's throughput numerator. gap_vs_clip is server audio over completed clip audio minus one. mismatch is true when the absolute gap exceeds SERVER_AUDIO_RTFX_MISMATCH_TOLERANCE, meaning the server counted a different amount of audio than the clip holds. Unavailable when a completed request carried no audio_processed. Not applicable in streaming mode. |
@@ -468,6 +474,7 @@ object is named once and then cited by path.
     - `trial_index`: int
     - `warmup_excluded`: int
     - `cell_wall_span_s`: float
+    - `cell_window_s`: null
     - `outcomes`: list[object]
       - item: object
         - `label`: string
@@ -507,6 +514,8 @@ object is named once and then cited by path.
         - `response_receive_times_s`: null
         - `response_final_flags`: null
         - `audio_clock_origin_s`: null
+        - `runner_started_s`: null
+        - `runner_ended_s`: null
     - `warmup_outcomes`: list[object] (same item shape as outcomes)
     - `reduction`: object
       - `counts`: object
@@ -702,6 +711,21 @@ object is named once and then cited by path.
         - `n_total`: int
         - `n_samples`: int
         - `population_definition`: string
+      - `achieved_concurrency`: object
+        - `name`: string
+        - `clock`: string
+        - `definition`: string
+        - `offered_lanes`: int
+        - `window_s`: null
+        - `mean`: null
+        - `peak`: null
+        - `full_fraction`: null
+        - `n_with_interval`: int
+        - `n_without_interval`: int
+        - `n_total`: int
+        - `population_definition`: string
+        - `availability`: string
+        - `reason`: string
       - `wer`: object
         - `policy`: string
         - `definition`: string
@@ -861,4 +885,5 @@ object is named once and then cited by path.
     - `streaming_rtfx`: same shape as `summary.across_trials.ttfs_p50_s`
     - `offline_rtfx`: same shape as `summary.across_trials.chunk_latency_p50_s`
     - `goodput_per_second`: same shape as `summary.across_trials.ttfs_p50_s`
+    - `achieved_concurrency_mean`: same shape as `summary.across_trials.chunk_latency_p50_s`
   - `pooled`: same shape as `trials[].reduction`

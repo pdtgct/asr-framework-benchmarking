@@ -37,6 +37,7 @@ from asrbench.audio import (
     read_pcm16,
 )
 from asrbench.clock import utc_timestamp
+from asrbench.definitions import REALTIME_PACING_SCHEDULE
 from asrbench.outcome import (
     FINALIZATION_CLOCK,
     NATIVE_LATENCY_CLOCK,
@@ -85,9 +86,34 @@ class RealtimeWebSocketAdapter:
     #: before the session starts.
     supported_workload_options: frozenset[str] = frozenset()
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
-        """Bind the adapter to a client session owned by the caller."""
+    def __init__(
+        self, session: aiohttp.ClientSession | None, *, owned: bool = False
+    ) -> None:
+        """Bind the adapter to a client session.
+
+        Args:
+            session: The caller's session, or ``None`` to open one on the
+                first session.
+            owned: Close the session in :meth:`aclose`.
+        """
         self._session = session
+        self._owned = owned or session is None
+
+    @classmethod
+    def owning_session(cls) -> RealtimeWebSocketAdapter:
+        """Return an adapter that opens and closes its own session."""
+        return cls(None, owned=True)
+
+    async def aclose(self) -> None:
+        """Close the client session if this adapter opened it."""
+        if self._owned and self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    def _client(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+        return self._session
 
     async def run(
         self,
@@ -124,7 +150,7 @@ class RealtimeWebSocketAdapter:
 
         try:
             _progress(progress_callback, label, "websocket.connecting", url=url)
-            async with self._session.ws_connect(url, max_msg_size=0) as ws:
+            async with self._client().ws_connect(url, max_msg_size=0) as ws:
                 _progress(progress_callback, label, "websocket.connected")
 
                 async def receive() -> None:
@@ -222,10 +248,35 @@ class RealtimeWebSocketAdapter:
                     await ws.send_str(json.dumps(payload))
 
                 async def append_all() -> bool:
-                    """Stream every frame; True if the stream ran to the end."""
+                    """Stream every frame; True if the stream ran to the end.
+
+                    Paced sessions follow REALTIME_PACING_SCHEDULE: chunk
+                    i goes no earlier than stream start plus i times
+                    chunk_ms plus its own duration, and nothing sleeps
+                    after the last chunk.
+                    """
                     nonlocal first_append_at, latest_append_at
                     cutoff = len(frames) // 2
+                    start = time.monotonic()
+                    outcome.audio_clock_origin_s = start
+                    sends: list[float] = []
+                    outcome.chunk_send_times_s = sends
+                    if request.pace:
+                        extras["pacing_schedule"] = REALTIME_PACING_SCHEDULE
+                    scheduled_ms = 0.0
                     for index, frame in enumerate(frames, start=1):
+                        if request.pace:
+                            frame_ms = (
+                                len(frame)
+                                / BYTES_PER_SAMPLE
+                                / request.sample_rate_hertz
+                                * 1000
+                            )
+                            target = start + (scheduled_ms + frame_ms) / 1000
+                            wait = target - time.monotonic()
+                            if wait > 0:
+                                await asyncio.sleep(wait)
+                            scheduled_ms += request.chunk_ms
                         if reader.done():
                             return False
                         if first_append_at is None:
@@ -239,6 +290,7 @@ class RealtimeWebSocketAdapter:
                             ] = utc_timestamp()
                         latest_append_at = time.monotonic()
                         outcome.last_audio_sent_s = latest_append_at
+                        sends.append(latest_append_at)
                         await send(
                             {
                                 "type": "input_audio_buffer.append",
@@ -261,8 +313,6 @@ class RealtimeWebSocketAdapter:
                             extras["disconnected_after_frames"] = index
                             await ws.close()
                             return False
-                        if request.pace:
-                            await asyncio.sleep(request.chunk_ms / 1000)
                     return True
 
                 update: dict[str, Any] = {

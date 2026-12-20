@@ -24,7 +24,7 @@ from asrbench.outcome import (
 # reader does not have to know the outcome field's historical name.
 TTFS_CLOCK = NATIVE_LATENCY_CLOCK
 
-SCHEMA_VERSION = "asrbench-receipt/6"
+SCHEMA_VERSION = "asrbench-receipt/7"
 
 #: Bumped when reducer or comparison-key semantics change. Replaces the
 #: git commit in the hard comparison key, so a docs-only commit does not
@@ -48,8 +48,13 @@ SCHEMA_VERSION = "asrbench-receipt/6"
 #: RTFx with it; and, on riva-grpc, paces chunks against an absolute
 #: schedule from stream start. A consumer of ``5`` must re-run: a
 #: chunks-plus-one session that read invalid now reads measured, and a
-#: paced riva-grpc cell no longer accumulates sleep drift.
-MEASUREMENT_SEMANTICS_VERSION = "6"
+#: paced riva-grpc cell no longer accumulates sleep drift. ``7`` paces
+#: realtime-ws on the same absolute schedule, sends its final commit
+#: right after the last chunk instead of after one more chunk's sleep,
+#: records its send trace, and stamps every session's runner interval
+#: for achieved concurrency. A consumer of ``6`` must re-run any
+#: realtime-ws baseline: its finalization included one client sleep.
+MEASUREMENT_SEMANTICS_VERSION = "7"
 
 GPU_IDENTITY_SERVER_DECLARED = "server_declared"
 GPU_IDENTITY_CLIENT_PROBE = "client_probe"
@@ -297,6 +302,34 @@ PACING_FIDELITY_TOLERANCE_FRACTION = "0.05"
 PACING_FIDELITY_UNAVAILABLE_REASON = "client_send_trace_not_in_outcome"
 PACING_FIDELITY_NOT_PACED_REASON = "pacing_disabled"
 RIVA_PACING_SCHEDULE = "absolute_from_stream_start"
+#: Same schedule name on realtime-ws; the two transports pace alike.
+REALTIME_PACING_SCHEDULE = RIVA_PACING_SCHEDULE
+REALTIME_PACING_SCHEDULE_DEFINITION = (
+    "realtime-ws paces against an absolute schedule from stream start, "
+    "with either client: stream start is taken after the cohort barrier "
+    "release and the non-final start commit; chunk i is sent no earlier "
+    "than stream start plus i times chunk_ms plus the duration of chunk "
+    "i; the final commit is sent immediately after the last chunk. Before "
+    "measurement semantics 7 the aiohttp client slept chunk_ms after "
+    "every chunk, the last included, so its finalization included one "
+    "client sleep."
+)
+ACHIEVED_CONCURRENCY_CLOCK = "client_monotonic/runner_session_interval"
+ACHIEVED_CONCURRENCY_DEFINITION = (
+    "Open sessions over the measured trial window [span start, span "
+    "end), warmup excluded. A session is open on the half-open interval "
+    "[runner_started_s, runner_ended_s): from just before the runner "
+    "calls the adapter to just after the adapter returns or fails, so a "
+    "timed-out or errored session holds its interval like any other. An "
+    "end and a start at the same instant count the end first. mean is "
+    "the summed open time inside the window divided by the window; peak "
+    "is the largest open count; full_fraction is the fraction of the "
+    "window with at least lanes sessions open. A session without both "
+    "stamps, or whose end precedes its start, is counted in "
+    "n_without_interval and contributes nothing."
+)
+ACHIEVED_CONCURRENCY_POOLED_REASON = "window_is_per_trial"
+ACHIEVED_CONCURRENCY_UNAVAILABLE_REASON = "no_trial_window"
 RIVA_PACING_SCHEDULE_DEFINITION = (
     "riva-grpc paces against an absolute schedule from stream start, as "
     "riva_streaming_asr_client does: chunk i is sent no earlier than "

@@ -1,0 +1,314 @@
+"""Adapter that runs realtime-ws sessions in the Rust lane engine.
+
+``asrbench-load`` (``rust/asrbench-load``) drives the sessions and takes
+every timestamp; this adapter starts it, writes one ``session`` line per
+:class:`SessionRequest`, and returns the ``outcome`` line it answers with.
+``docs/lane-engine.md`` defines the protocol and its failure modes.
+
+Standard library only: the engine is a subprocess, not an import.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import time
+from dataclasses import asdict, fields
+from typing import Any
+
+from asrbench.adapter import SessionAdmissionBarrier, SessionProgressCallback
+from asrbench.config import ConfigError
+from asrbench.outcome import SessionOutcome, SessionRequest
+from asrbench.spec import TargetSpec
+
+#: Protocol version this adapter speaks.
+PROTOCOL = 1
+#: The clock the engine must read: the one ``time.monotonic`` reads.
+EXPECTED_CLOCK = {
+    "darwin": "CLOCK_UPTIME_RAW",
+}.get(os.uname().sysname.lower(), "CLOCK_MONOTONIC")
+HELLO_TIMEOUT_S = 10.0
+CANCEL_ACK_TIMEOUT_S = 5.0
+CLOSE_TIMEOUT_S = 10.0
+_OUTCOME_FIELDS = frozenset(item.name for item in fields(SessionOutcome))
+#: Stream buffer limit: an outcome line carries every interim latency.
+_LINE_LIMIT = 64 * 1024 * 1024
+
+
+class LaneEngineError(RuntimeError):
+    """The engine exited or broke the protocol."""
+
+
+class LaneEngineAdapter:
+    """Drives ``/v1/realtime`` sessions through ``asrbench-load``."""
+
+    name = "realtime-ws/lane-engine"
+    #: Same contract as :class:`RealtimeWebSocketAdapter`.
+    supported_workload_options: frozenset[str] = frozenset()
+    supported_sample_rates = frozenset({8_000, 16_000})
+
+    def __init__(self, binary: str) -> None:
+        """Store the engine path; :meth:`start` launches it."""
+        self._binary = binary
+        self._process: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._write_lock = asyncio.Lock()
+        self._pending: dict[str, asyncio.Future[SessionOutcome]] = {}
+        self._barriers: dict[str, SessionAdmissionBarrier] = {}
+        self._barrier_tasks: set[asyncio.Task[None]] = set()
+        self._dead: str | None = None
+        self._clock_record: dict[str, Any] = {}
+        #: Outcomes for a label with no waiting session; never matched.
+        self.stray_outcomes = 0
+        #: Lines the engine answered with ``error``.
+        self.engine_errors: list[str] = []
+
+    @classmethod
+    def from_target(cls, target: TargetSpec) -> LaneEngineAdapter:
+        """Build from ``transport_options.lane_engine_bin``.
+
+        Raises:
+            ConfigError: The binary is not found.
+        """
+        named = target.transport_options.get("lane_engine_bin", "asrbench-load")
+        if not isinstance(named, str) or not named:
+            raise ConfigError("lane_engine_bin must be a non-empty string")
+        found = shutil.which(named)
+        if found is None:
+            raise ConfigError(
+                f"lane engine binary {named!r} not found; build it with "
+                "`cargo build --release` in rust/ and put it on PATH or "
+                "name it in transport_options.lane_engine_bin"
+            )
+        return cls(found)
+
+    async def start(self) -> None:
+        """Launch the engine and check its protocol and clock.
+
+        Raises:
+            ConfigError: The engine does not answer, speaks another
+                protocol, or reads another clock.
+        """
+        if self._process is not None:
+            return
+        self._process = await asyncio.create_subprocess_exec(
+            self._binary,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=None,
+            limit=_LINE_LIMIT,
+        )
+        assert self._process.stdout is not None
+        before = time.monotonic()
+        await self._write({"op": "hello", "protocol": PROTOCOL})
+        try:
+            line = await asyncio.wait_for(
+                self._process.stdout.readline(), timeout=HELLO_TIMEOUT_S
+            )
+        except (TimeoutError, asyncio.TimeoutError) as error:  # noqa: UP041
+            await self._kill()
+            raise ConfigError("lane engine did not answer hello") from error
+        after = time.monotonic()
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError as error:
+            await self._kill()
+            raise ConfigError(
+                f"lane engine hello unreadable: {line!r}"
+            ) from error
+        refusal = _hello_refusal(reply, before, after)
+        if refusal is not None:
+            await self._kill()
+            raise ConfigError(refusal)
+        self._clock_record = {
+            "engine_version": reply.get("version"),
+            "engine_clock": reply.get("clock"),
+            "python_clock": time.get_clock_info("monotonic").implementation,
+        }
+        self._reader = asyncio.create_task(self._read())
+
+    async def run(
+        self,
+        request: SessionRequest,
+        *,
+        admission_barrier: SessionAdmissionBarrier | None = None,
+        progress_callback: SessionProgressCallback | None = None,
+    ) -> SessionOutcome:
+        """Run one session in the engine and return its outcome."""
+        del progress_callback  # diagnostics stay in the engine's stderr
+        if self._process is None:
+            await self.start()
+        if self._dead is not None:
+            # The runner records this as an errored session.
+            raise LaneEngineError(self._dead)
+        label = request.label
+        if label in self._pending:
+            raise LaneEngineError(f"label {label} is already open")
+        future: asyncio.Future[SessionOutcome] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._pending[label] = future
+        if admission_barrier is not None:
+            self._barriers[label] = admission_barrier
+        payload = asdict(request)
+        payload["clip_path"] = str(request.clip_path)
+        try:
+            await self._write(
+                {
+                    "op": "session",
+                    "request": payload,
+                    "barrier": admission_barrier is not None,
+                }
+            )
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # The runner's hang guard fired. Stop the engine session and
+            # wait, bounded, for it to close the socket before the lane
+            # opens its next session.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(
+                    self._write(
+                        {"op": "cancel", "label": label, "reason": "cancelled"}
+                    )
+                )
+                await asyncio.wait_for(
+                    asyncio.shield(future), timeout=CANCEL_ACK_TIMEOUT_S
+                )
+            raise
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self._fail_all(f"lane engine pipe closed: {error}")
+            raise LaneEngineError(str(self._dead)) from error
+        finally:
+            self._pending.pop(label, None)
+            self._barriers.pop(label, None)
+
+    async def aclose(self) -> None:
+        """Shut the engine down, then kill it if it does not exit."""
+        process = self._process
+        if process is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._write({"op": "shutdown"})
+        if process.stdin is not None:
+            with contextlib.suppress(Exception):
+                process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=CLOSE_TIMEOUT_S)
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+            await self._kill()
+        if self._reader is not None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(self._reader, timeout=CLOSE_TIMEOUT_S)
+        for task in list(self._barrier_tasks):
+            task.cancel()
+
+    async def _write(self, message: dict[str, Any]) -> None:
+        process = self._process
+        if process is None or process.stdin is None:
+            raise LaneEngineError("lane engine is not running")
+        data = (json.dumps(message) + "\n").encode()
+        async with self._write_lock:
+            process.stdin.write(data)
+            await process.stdin.drain()
+
+    async def _read(self) -> None:
+        process = self._process
+        assert process is not None and process.stdout is not None
+        try:
+            while True:
+                line = await process.stdout.readline()
+                if not line:
+                    break
+                message = json.loads(line)
+                op = message.get("op")
+                if op == "outcome":
+                    self._deliver(message["outcome"])
+                elif op == "admitted":
+                    self._admit(str(message["label"]))
+                elif op == "error":
+                    self.engine_errors.append(str(message.get("detail")))
+        except (ValueError, KeyError) as error:
+            self._fail_all(f"lane engine protocol error: {error}")
+            await self._kill()
+            return
+        code = await process.wait()
+        self._fail_all(f"lane engine exited with code {code}")
+
+    def _deliver(self, raw: dict[str, Any]) -> None:
+        label = str(raw.get("label"))
+        future = self._pending.get(label)
+        if future is None or future.done():
+            self.stray_outcomes += 1
+            return
+        known = {
+            key: value for key, value in raw.items() if key in _OUTCOME_FIELDS
+        }
+        outcome = SessionOutcome(**known)
+        outcome.protocol_extras["lane_engine"] = dict(self._clock_record)
+        future.set_result(outcome)
+
+    def _admit(self, label: str) -> None:
+        barrier = self._barriers.get(label)
+        if barrier is None:
+            return
+        task = asyncio.create_task(self._await_barrier(label, barrier))
+        self._barrier_tasks.add(task)
+        task.add_done_callback(self._barrier_tasks.discard)
+
+    async def _await_barrier(
+        self, label: str, barrier: SessionAdmissionBarrier
+    ) -> None:
+        try:
+            markers = await barrier.wait(label)
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+            with contextlib.suppress(Exception):
+                await self._write({"op": "barrier_timeout", "label": label})
+            return
+        with contextlib.suppress(Exception):
+            await self._write(
+                {"op": "release", "label": label, "markers": markers}
+            )
+
+    def _fail_all(self, detail: str) -> None:
+        self._dead = self._dead or detail
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.set_exception(LaneEngineError(detail))
+
+    async def _kill(self) -> None:
+        process = self._process
+        if process is None or process.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+
+def _hello_refusal(
+    reply: dict[str, Any], before: float, after: float
+) -> str | None:
+    """Return why the engine's ``hello`` is unacceptable, or ``None``."""
+    if reply.get("op") != "hello":
+        return f"lane engine answered {reply.get('op')!r}, not hello"
+    if reply.get("protocol") != PROTOCOL:
+        return (
+            f"lane engine speaks protocol {reply.get('protocol')!r}; "
+            f"this adapter speaks {PROTOCOL}"
+        )
+    if reply.get("clock") != EXPECTED_CLOCK:
+        return (
+            f"lane engine reads {reply.get('clock')!r}; time.monotonic "
+            f"reads {EXPECTED_CLOCK} "
+            f"({time.get_clock_info('monotonic').implementation})"
+        )
+    now = reply.get("now_s")
+    if not isinstance(now, (int, float)) or not before <= now <= after:
+        return (
+            f"lane engine clock {now!r} is outside the bracket "
+            f"[{before}, {after}] of time.monotonic; the two processes "
+            "do not read one clock"
+        )
+    return None

@@ -30,6 +30,12 @@ into the WAV that preset names and prints the WAV sha256. Set `--model` to the
 `realtime-ws`. Offline Recognize is not implemented, so roadmap step 3 is not closed.
 See [`docs/roadmap.md`](docs/roadmap.md).
 
+`realtime-ws` runs from the command line with either of two clients, chosen by
+`transport_options.client`: `aiohttp` (the default, needs the `websocket` extra) or
+`lane-engine`, the Rust program in `rust/` that runs every session's send loop and
+takes its timestamps ([`docs/lane-engine.md`](docs/lane-engine.md)). Both pace on one
+absolute schedule and record a send trace, so pacing fidelity is measured for either.
+
 Version 1.0 is when the receipt schema and the adapter interface take semantic
 versioning.
 
@@ -42,6 +48,7 @@ versioning.
 | [`docs/corpus.md`](docs/corpus.md) | Which audio answers which question, and how each artifact is prepared |
 | [`docs/roadmap.md`](docs/roadmap.md) | Current position and the remaining steps |
 | [`docs/receipt-schema.md`](docs/receipt-schema.md) | Generated receipt shape and the emitted definition strings |
+| [`docs/lane-engine.md`](docs/lane-engine.md) | The Rust lane engine: protocol, failure modes, acceptance |
 | [`AGENTS.md`](AGENTS.md) | Working rules — canonical for both humans and agents |
 
 ## What it measures
@@ -127,6 +134,13 @@ Requires Python 3.10 or newer.
 ```bash
 uv venv
 uv pip install -e ".[dev]"
+```
+
+The lane engine needs a Rust toolchain (`rust/rust-toolchain.toml` pins it):
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+export PATH="$PWD/rust/target/release:$PATH"   # or set transport_options.lane_engine_bin
 ```
 
 ## Quickstart

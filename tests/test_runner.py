@@ -14,7 +14,7 @@ from asrbench.config import ConfigError, resolve
 from asrbench.identity import FixedProbe, GitState, collect_hardware
 from asrbench.outcome import SessionOutcome, SessionRequest
 from asrbench.runner import AdvancingClock, load_adapter, run_benchmark
-from asrbench.spec import ResolvedConfig
+from asrbench.spec import ResolvedConfig, TargetSpec
 
 _PRESET = Path("presets/mock-streaming.json")
 
@@ -259,16 +259,32 @@ def test_unknown_transport_names_the_lane_unavailable_seam() -> None:
     assert "future" in str(caught.value)
 
 
-def test_realtime_ws_is_not_opened_by_the_runner() -> None:
-    config = resolve(
-        env={},
-        overrides={
-            ("target", "transport"): "realtime-ws",
-            ("target", "checkpoint_id"): "declared-weights",
-        },
-    )
-    with pytest.raises(ConfigError, match="caller-owned"):
-        load_adapter(config.target)
+def test_realtime_ws_clients_are_built_by_the_runner(
+    tmp_path: Path,
+) -> None:
+    def target(options: dict[str, object]) -> TargetSpec:
+        return resolve(
+            env={},
+            overrides={
+                ("target", "transport"): "realtime-ws",
+                ("target", "checkpoint_id"): "declared-weights",
+                ("target", "transport_options"): options,
+            },
+        ).target
+
+    built = load_adapter(target({}))
+    assert built.name == "realtime-ws"
+    with pytest.raises(ConfigError, match="not aiohttp or lane-engine"):
+        load_adapter(target({"client": "curl"}))
+    with pytest.raises(ConfigError, match="not found"):
+        load_adapter(
+            target(
+                {
+                    "client": "lane-engine",
+                    "lane_engine_bin": str(tmp_path / "absent"),
+                }
+            )
+        )
 
 
 def _drive(

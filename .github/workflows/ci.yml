@@ -50,3 +50,36 @@ jobs:
       # it does not make the core import a transport library.
       - name: Tests
         run: uv run pytest -q
+
+  # The Rust lane engine (rust/asrbench-load): its own checks, then the
+  # engine tier of tests/test_lane_engine.py, which the job above skips
+  # because it does not build the binary.
+  lane-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        working-directory: rust
+        # rust-toolchain.toml pins the channel; rustup installs it here.
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Rust checks
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+
+      - name: Engine tests
+        env:
+          ASRBENCH_LOAD_BIN: ${{ github.workspace }}/rust/target/release/asrbench-load
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev,websocket]"
+          uv run pytest -q tests/test_lane_engine.py

@@ -1,0 +1,519 @@
+"""The realtime-ws clients: the aiohttp adapter and the Rust lane engine.
+
+The first tests need no engine binary: the aiohttp client's absolute pacing
+schedule and send trace, the runner's session interval, the
+achieved-concurrency reducer and the engine's start-up checks. The rest run
+the engine (``rust/asrbench-load``) and are skipped, saying so, when it is
+not built; the ``lane-engine`` CI job builds it. They drive both clients
+against one scripted server and compare outcomes session by session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import signal
+import sys
+import time
+import wave
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("aiohttp")
+
+from asrbench.adapters.lane_engine import (  # noqa: E402
+    EXPECTED_CLOCK,
+    PROTOCOL,
+    LaneEngineAdapter,
+    _hello_refusal,
+)
+from asrbench.adapters.realtime_ws import RealtimeWebSocketAdapter  # noqa: E402
+from asrbench.config import ConfigError, resolve  # noqa: E402
+from asrbench.definitions import REALTIME_PACING_SCHEDULE  # noqa: E402
+from asrbench.identity import (  # noqa: E402
+    FixedProbe,
+    GitState,
+    collect_hardware,
+)
+from asrbench.outcome import SessionOutcome, SessionRequest  # noqa: E402
+from asrbench.reducers import _achieved_concurrency  # noqa: E402
+from asrbench.runner import CohortBarrier, run_benchmark  # noqa: E402
+from tests.realtime_fake import FakeRealtime  # noqa: E402
+
+_REPO = Path(__file__).parents[1]
+_RATE = 16_000
+
+
+def _engine_binary() -> str | None:
+    named = os.environ.get("ASRBENCH_LOAD_BIN")
+    if named:
+        return shutil.which(named)
+    for profile in ("release", "debug"):
+        candidate = _REPO / "rust" / "target" / profile / "asrbench-load"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+_BINARY = _engine_binary()
+needs_engine = pytest.mark.skipif(
+    _BINARY is None,
+    reason="asrbench-load is not built (cargo build --release in rust/)",
+)
+
+
+def _clip(directory: Path, seconds: float, rate: int = _RATE) -> Path:
+    path = directory / f"clip-{seconds}-{rate}.wav"
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x01\x00" * int(seconds * rate))
+    return path
+
+
+def _request(
+    url: str,
+    clip: Path,
+    *,
+    label: str = "t0-lane0-i0",
+    model: str = "ok",
+    chunk_ms: int = 80,
+    timeout_s: float = 2.0,
+    rate: int = _RATE,
+) -> SessionRequest:
+    return SessionRequest(
+        endpoint_url=url,
+        model=model,
+        clip_path=clip,
+        label=label,
+        chunk_ms=chunk_ms,
+        cadence_ms=None,
+        timeout_s=timeout_s,
+        lifecycle="full",
+        pace=True,
+        sample_rate_hertz=rate,
+    )
+
+
+def _serve(
+    body: Callable[[FakeRealtime], Awaitable[Any]],
+) -> Any:
+    async def main() -> Any:
+        fake = FakeRealtime()
+        await fake.start()
+        try:
+            return await body(fake)
+        finally:
+            await fake.stop()
+
+    return asyncio.run(main())
+
+
+# Fields that hold times or client-specific residue. Everything else must
+# be equal between the two clients.
+_TIMED = {
+    "ttfs_s",
+    "final_latency_s",
+    "response_latencies_s",
+    "first_audio_sent_s",
+    "last_audio_sent_s",
+    "final_received_s",
+    "chunk_send_times_s",
+    "audio_clock_origin_s",
+    "protocol_extras",
+    "error_detail",
+}
+
+
+def _comparable(outcome: SessionOutcome) -> dict[str, Any]:
+    data = {k: v for k, v in asdict(outcome).items() if k not in _TIMED}
+    extras = outcome.protocol_extras
+    data["extras"] = {
+        key: extras.get(key)
+        for key in ("timed_out", "usage", "pacing_schedule")
+    }
+    data["has_error_detail"] = outcome.error_detail is not None
+    data["n_sends"] = len(outcome.chunk_send_times_s or [])
+    data["n_response_latencies"] = len(outcome.response_latencies_s)
+    return data
+
+
+# -- default tier ---------------------------------------------------------
+
+
+def test_aiohttp_paces_absolutely_and_commits_after_the_last_chunk(
+    tmp_path: Path,
+) -> None:
+    # 0.45 s at 80 ms: five full chunks and one 50 ms chunk.
+    clip = _clip(tmp_path, 0.45)
+
+    async def body(fake: FakeRealtime) -> SessionOutcome:
+        adapter = RealtimeWebSocketAdapter.owning_session()
+        try:
+            return await adapter.run(_request(fake.url, clip))
+        finally:
+            await adapter.aclose()
+
+    outcome = _serve(body)
+    assert outcome.transcript == "heard 14400"
+    assert (
+        outcome.protocol_extras["pacing_schedule"] == REALTIME_PACING_SCHEDULE
+    )
+    origin = outcome.audio_clock_origin_s
+    sends = outcome.chunk_send_times_s
+    assert origin is not None and sends is not None and len(sends) == 6
+    ends = [0.08, 0.16, 0.24, 0.32, 0.40, 0.45]
+    for sent, end in zip(sends, ends, strict=True):
+        assert sent >= origin + end - 1e-3
+        assert sent - (origin + end) < 0.05
+    # No sleep after the last chunk: finalization is the server's answer
+    # to the final commit, not a client sleep.
+    assert outcome.final_latency_s is not None
+    assert outcome.final_latency_s < 0.04
+
+
+def test_runner_stamps_session_intervals_and_concurrency(
+    tmp_path: Path,
+) -> None:
+    async def body(fake: FakeRealtime) -> dict[str, Any]:
+        config = resolve(
+            env={},
+            overrides={
+                ("workload", "lanes"): 4,
+                ("workload", "population"): [{"lanes": 4}],
+                ("workload", "iterations"): 2,
+                ("workload", "warmup"): 0,
+                ("workload", "trials"): 1,
+                ("workload", "chunk_ms"): 80,
+                ("workload", "clip", "duration_s"): 0.4,
+                ("target", "transport"): "realtime-ws",
+                ("target", "endpoint_url"): fake.url,
+                ("target", "model"): "ok",
+                ("target", "checkpoint_id"): "declared-weights",
+                (
+                    "run",
+                    "pass_policy",
+                    "sustainability_policy",
+                ): "completion_fraction",
+            },
+        )
+        receipt: dict[str, Any] = await run_benchmark(
+            config,
+            hardware=collect_hardware(FixedProbe(None)),
+            git_state=GitState(commit="unknown", dirty=False, available=False),
+            materialize_dir=tmp_path,
+            env={},
+        )
+        return receipt
+
+    receipt = _serve(body)
+    trial = receipt["trials"][0]
+    block = trial["reduction"]["achieved_concurrency"]
+    assert block["availability"] == "measured"
+    assert block["peak"] == 4
+    assert block["n_with_interval"] == 8
+    assert 2.0 < block["mean"] <= 4.0
+    assert trial["cell_window_s"] is not None
+    for outcome in trial["outcomes"]:
+        assert outcome["runner_started_s"] < outcome["runner_ended_s"]
+
+
+def _interval(start: float | None, end: float | None) -> SessionOutcome:
+    outcome = SessionOutcome(
+        label="x",
+        lifecycle="full",
+        clip_name="c",
+        chunk_ms=80,
+        audio_duration_s=1.0,
+    )
+    outcome.runner_started_s = start
+    outcome.runner_ended_s = end
+    return outcome
+
+
+def test_achieved_concurrency_counts_half_open_intervals() -> None:
+    outcomes = [
+        _interval(0.0, 2.0),
+        _interval(2.0, 4.0),  # starts as the first ends: never two open
+        _interval(1.0, 3.0),
+        _interval(None, 1.0),
+        _interval(3.0, 1.0),
+    ]
+    block = _achieved_concurrency(
+        outcomes, lanes=2, window_s=(0.0, 4.0), pooled=False
+    )
+    assert block["peak"] == 2
+    assert block["mean"] == pytest.approx(6.0 / 4.0)
+    assert block["full_fraction"] == pytest.approx(2.0 / 4.0)
+    assert block["n_without_interval"] == 2
+    pooled = _achieved_concurrency(
+        outcomes, lanes=2, window_s=(0.0, 4.0), pooled=True
+    )
+    assert pooled["availability"] == "unavailable"
+
+
+def test_hello_refusals_name_the_mismatch() -> None:
+    good = {"op": "hello", "protocol": PROTOCOL, "clock": EXPECTED_CLOCK}
+    assert _hello_refusal({**good, "now_s": 5.0}, 4.0, 6.0) is None
+    assert "protocol" in str(
+        _hello_refusal({**good, "protocol": 9, "now_s": 5.0}, 4.0, 6.0)
+    )
+    assert "reads" in str(
+        _hello_refusal({**good, "clock": "CLOCK_REALTIME", "now_s": 5.0}, 4, 6)
+    )
+    assert "bracket" in str(_hello_refusal({**good, "now_s": 9.0}, 4.0, 6.0))
+
+
+def test_lane_engine_refuses_a_missing_binary(tmp_path: Path) -> None:
+    config = resolve(
+        env={},
+        overrides={
+            ("target", "transport"): "realtime-ws",
+            ("target", "checkpoint_id"): "declared-weights",
+            ("target", "transport_options"): {
+                "client": "lane-engine",
+                "lane_engine_bin": str(tmp_path / "absent"),
+            },
+        },
+    )
+    with pytest.raises(ConfigError, match="not found"):
+        LaneEngineAdapter.from_target(config.target)
+
+
+# -- engine tier ----------------------------------------------------------
+
+
+async def _both(
+    fake: FakeRealtime, request: SessionRequest
+) -> tuple[SessionOutcome, SessionOutcome, list[str], list[str]]:
+    aio = RealtimeWebSocketAdapter.owning_session()
+    engine = LaneEngineAdapter(str(_BINARY))
+    await engine.start()
+    try:
+        left = await aio.run(request)
+        left_kinds = (
+            list(fake.connections[-1].kinds) if fake.connections else []
+        )
+        right = await engine.run(request)
+        right_kinds = (
+            list(fake.connections[-1].kinds) if fake.connections else []
+        )
+    finally:
+        await aio.aclose()
+        await engine.aclose()
+    return left, right, left_kinds, right_kinds
+
+
+@needs_engine
+@pytest.mark.parametrize(
+    ("model", "seconds", "rate"),
+    [
+        ("ok", 0.45, _RATE),
+        ("ok", 0.45, 8_000),
+        ("error-before-update", 0.3, _RATE),
+        ("close-before-update", 0.3, _RATE),
+        ("no-update", 0.3, _RATE),
+        ("never-done", 0.3, _RATE),
+        ("close-mid-stream", 0.6, _RATE),
+    ],
+)
+def test_engine_matches_aiohttp_session_by_session(
+    tmp_path: Path, model: str, seconds: float, rate: int
+) -> None:
+    clip = _clip(tmp_path, seconds, rate)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(
+            fake.url, clip, model=model, rate=rate, timeout_s=0.5
+        )
+        return await _both(fake, request)
+
+    left, right, left_kinds, right_kinds = _serve(body)
+    assert _comparable(right) == _comparable(left)
+    assert right_kinds == left_kinds
+    if left.final_latency_s is not None:
+        assert right.final_latency_s is not None
+        assert abs(right.final_latency_s - left.final_latency_s) < 0.05
+    if left.ttfs_s is not None:
+        assert right.ttfs_s is not None
+        assert abs(right.ttfs_s - left.ttfs_s) < 0.05
+
+
+@needs_engine
+def test_engine_cancel_closes_the_socket_before_returning(
+    tmp_path: Path,
+) -> None:
+    clip = _clip(tmp_path, 2.0)
+
+    async def body(fake: FakeRealtime) -> tuple[float, float | None]:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            task = asyncio.create_task(engine.run(_request(fake.url, clip)))
+            await asyncio.sleep(0.4)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # The engine closed the socket before run() re-raised; give
+            # the server's handler a moment to record it.
+            returned = time.monotonic()
+            await asyncio.sleep(0.05)
+            return returned, fake.connections[0].closed_at
+        finally:
+            await engine.aclose()
+
+    returned, closed = _serve(body)
+    assert closed is not None and closed <= returned + 0.01
+
+
+@needs_engine
+def test_engine_barrier_admits_every_lane_and_times_out(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> list[SessionOutcome]:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            barrier = CohortBarrier(16, timeout_s=2.0)
+            admitted = await asyncio.gather(
+                *(
+                    engine.run(
+                        _request(fake.url, clip, label=f"t0-lane{i}-i0"),
+                        admission_barrier=barrier,
+                    )
+                    for i in range(16)
+                )
+            )
+            lonely = CohortBarrier(2, timeout_s=0.3)
+            late = await engine.run(
+                _request(fake.url, clip, label="t0-lane99-i0"),
+                admission_barrier=lonely,
+            )
+            return [*admitted, late]
+        finally:
+            await engine.aclose()
+
+    outcomes = _serve(body)
+    assert all(item.transcript == "heard 9600" for item in outcomes[:16])
+    late = outcomes[16]
+    assert late.timed_out
+    assert late.error_detail == "TimeoutError: cohort barrier"
+
+
+@needs_engine
+def test_engine_death_fails_every_open_session_promptly(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 3.0)
+
+    async def body(fake: FakeRealtime) -> list[BaseException | SessionOutcome]:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            tasks = [
+                asyncio.create_task(
+                    engine.run(_request(fake.url, clip, label=f"l{i}"))
+                )
+                for i in range(4)
+            ]
+            await asyncio.sleep(0.3)
+            assert engine._process is not None
+            os.kill(engine._process.pid, signal.SIGKILL)
+            done = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
+            )
+            after: BaseException | SessionOutcome
+            try:
+                after = await engine.run(_request(fake.url, clip, label="l9"))
+            except Exception as error:  # noqa: BLE001
+                after = error
+            return [*done, after]
+        finally:
+            await engine.aclose()
+
+    results = _serve(body)
+    assert all(isinstance(item, RuntimeError) for item in results)
+    assert "exited" in str(results[0])
+
+
+@needs_engine
+def test_engine_shutdown_ends_open_sessions(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 5.0)
+
+    async def body(fake: FakeRealtime) -> list[float | None]:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        tasks = [
+            asyncio.create_task(
+                engine.run(_request(fake.url, clip, label=f"l{i}"))
+            )
+            for i in range(3)
+        ]
+        await asyncio.sleep(0.3)
+        await asyncio.wait_for(engine.aclose(), timeout=5.0)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(0.05)
+        return [item.closed_at for item in fake.connections]
+
+    closed = _serve(body)
+    assert len(closed) == 3 and all(item is not None for item in closed)
+
+
+@needs_engine
+def test_engine_paces_256_lanes(tmp_path: Path) -> None:
+    async def body(fake: FakeRealtime) -> dict[str, Any]:
+        config = resolve(
+            env={},
+            overrides={
+                ("workload", "lanes"): 256,
+                ("workload", "population"): [{"lanes": 256}],
+                ("workload", "iterations"): 1,
+                ("workload", "warmup"): 0,
+                ("workload", "trials"): 1,
+                ("workload", "chunk_ms"): 80,
+                ("workload", "clip", "duration_s"): 1.6,
+                ("workload", "timeout_s"): 10.0,
+                ("target", "transport"): "realtime-ws",
+                ("target", "endpoint_url"): fake.url,
+                ("target", "model"): "ok",
+                ("target", "checkpoint_id"): "declared-weights",
+                ("target", "transport_options"): {
+                    "client": "lane-engine",
+                    "lane_engine_bin": str(_BINARY),
+                },
+                (
+                    "run",
+                    "pass_policy",
+                    "sustainability_policy",
+                ): "completion_fraction",
+            },
+        )
+        receipt: dict[str, Any] = await run_benchmark(
+            config,
+            hardware=collect_hardware(FixedProbe(None)),
+            git_state=GitState(commit="unknown", dirty=False, available=False),
+            materialize_dir=tmp_path,
+            env={},
+        )
+        return receipt
+
+    receipt = _serve(body)
+    reduction = receipt["trials"][0]["reduction"]
+    assert (
+        receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
+    )
+    assert reduction["counts"]["completed"] == 256
+    assert reduction["achieved_concurrency"]["peak"] == 256
+    fidelity = reduction["pacing_fidelity"]
+    if sys.platform == "linux":
+        assert fidelity["validity"] == "paced"
+    else:
+        # macOS timer coalescing adds about 3 ms to every wake-up, one
+        # lane or 256, for either client; the 5 ms floor is a Linux bound.
+        assert fidelity["validity"] in {"paced", "pacing_lagged"}
