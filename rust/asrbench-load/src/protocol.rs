@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const PROTOCOL: u32 = 1;
+/// 2 adds `session_ack` and `session_ack_grace_s` to `session`: an engine
+/// that speaks 1 would ignore them.
+pub const PROTOCOL: u32 = 2;
 
 /// Clock constants, verbatim from `asrbench.outcome`.
 pub const NATIVE_LATENCY_CLOCK: &str =

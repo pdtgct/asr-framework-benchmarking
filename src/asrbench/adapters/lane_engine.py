@@ -28,8 +28,10 @@ from asrbench.config import ConfigError
 from asrbench.outcome import SessionOutcome, SessionRequest
 from asrbench.spec import TargetSpec
 
-#: Protocol version this adapter speaks.
-PROTOCOL = 1
+#: Protocol version this adapter speaks. 2 adds ``session_ack`` and
+#: ``session_ack_grace_s`` to ``session``; an engine that speaks 1 would
+#: ignore them, so the hello refuses it.
+PROTOCOL = 2
 #: The clock the engine must read: the one ``time.monotonic`` reads.
 EXPECTED_CLOCK = {
     "darwin": "CLOCK_UPTIME_RAW",

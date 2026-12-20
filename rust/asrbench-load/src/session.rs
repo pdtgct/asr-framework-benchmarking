@@ -443,6 +443,9 @@ async fn drive(
                 "exception".into(),
                 Value::String("TimeoutError: session.updated was not received".into()),
             );
+            // Return under the lock: a `session.updated` the reader sets
+            // after this must not start a timed-out session.
+            return Ok(());
         }
     }
     if !(flags.borrow().updated || assumed) {

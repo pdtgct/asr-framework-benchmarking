@@ -739,6 +739,9 @@ def test_engine_matches_aiohttp_session_by_session(
             # The error lands after the first delta: the server took the
             # update, so the error does not withdraw it.
             assert outcome.interim_count > 0
+            assert [e.get("code") for e in outcome.protocol_errors] == [
+                "late_rejection"
+            ]
             assert "session_update_rejected_after_grace_at" not in markers
             assert outcome.configured
         if model == "no-update-slow-done" and ack == "none":
