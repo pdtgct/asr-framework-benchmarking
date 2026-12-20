@@ -488,10 +488,13 @@ FRONTIER_DEFINITION = (
     "or checkpoints are not drawn on one edge."
 )
 RUNNER_HANG_GUARD_DEFINITION = (
-    "The runner hang guard waits twice timeout_s, plus one timeout_s "
-    "for the cohort barrier, plus the clip duration when pacing, plus "
-    f"{RUNNER_HANG_GRACE_S} seconds. realtime-ws may spend timeout_s "
-    "waiting for session.updated and timeout_s again waiting for the "
+    "The runner hang guard waits the handshake bound, plus one timeout_s "
+    "for the cohort barrier, plus one timeout_s for the final, plus the "
+    f"clip duration when pacing, plus {RUNNER_HANG_GRACE_S} seconds. The "
+    "handshake bound is timeout_s, or the larger of timeout_s and "
+    "session_ack_grace_s when realtime-ws runs with session_ack none. "
+    "realtime-ws may spend the handshake bound waiting for "
+    "session.updated or a rejection and timeout_s again waiting for the "
     "final, and a peer may spend timeout_s at the barrier on the "
     "slowest handshake. The adapter owns each timeout_s and may return "
     "a partial outcome. The guard replaces the outcome only when the "

@@ -387,12 +387,15 @@ async fn drive(
 
     let ack_none = request.session_ack == "none";
     let mut assumed = false;
-    let timeout = std::time::Duration::from_secs_f64(if ack_none {
-        request.session_ack_grace_s
+    let timeout = std::time::Duration::from_secs_f64(request.timeout_s);
+    // Under `none` the handshake waits only the grace; the final still
+    // waits `timeout_s`.
+    let handshake_timeout = if ack_none {
+        std::time::Duration::from_secs_f64(request.session_ack_grace_s)
     } else {
-        request.timeout_s
-    });
-    if tokio::time::timeout(timeout, flags.wait_for(|f| f.handshake_complete))
+        timeout
+    };
+    if tokio::time::timeout(handshake_timeout, flags.wait_for(|f| f.handshake_complete))
         .await
         .is_err()
     {

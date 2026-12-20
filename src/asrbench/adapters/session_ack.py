@@ -5,6 +5,7 @@ Shared by both realtime-ws clients; standard library only.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -26,13 +27,16 @@ def session_ack_options(options: Mapping[str, Any]) -> tuple[str, float]:
             number.
     """
     ack = options.get("session_ack", "updated")
-    if ack not in SESSION_ACKS:
+    if not isinstance(ack, str) or ack not in SESSION_ACKS:
         raise ConfigError(f"session_ack {ack!r} is not updated or none")
     grace = options.get("session_ack_grace_s", DEFAULT_SESSION_ACK_GRACE_S)
     if (
         isinstance(grace, bool)
         or not isinstance(grace, (int, float))
+        or not math.isfinite(grace)
         or grace <= 0
     ):
-        raise ConfigError("session_ack_grace_s must be a positive number")
+        raise ConfigError(
+            "session_ack_grace_s must be a finite positive number"
+        )
     return str(ack), float(grace)

@@ -553,8 +553,63 @@ def test_session_ack_options_are_checked() -> None:
     ) == ("none", 0.5)
     with pytest.raises(ConfigError, match="not updated or none"):
         session_ack_options({"session_ack": "created"})
-    with pytest.raises(ConfigError, match="positive number"):
-        session_ack_options({"session_ack_grace_s": 0})
+    for bad in ({"session_ack": "created"}, {"session_ack": ["none"]}):
+        with pytest.raises(ConfigError, match="not updated or none"):
+            session_ack_options(bad)
+    for grace in (0, -1, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(ConfigError, match="finite positive number"):
+            session_ack_options({"session_ack_grace_s": grace})
+
+
+def test_the_hang_guard_budgets_the_ack_grace() -> None:
+    from asrbench.definitions import RUNNER_HANG_GRACE_S
+    from asrbench.runner import hang_guard_s
+
+    plain = hang_guard_s(0.1, 1.0, pacing=False)
+    assert plain == pytest.approx(0.3 + RUNNER_HANG_GRACE_S)
+    assert hang_guard_s(0.1, 1.0, pacing=False, handshake_s=2.0) == (
+        pytest.approx(2.2 + RUNNER_HANG_GRACE_S)
+    )
+
+
+@needs_engine
+@pytest.mark.parametrize(
+    "model", ["error-before-update", "close-before-update"]
+)
+def test_ack_none_streams_nothing_after_a_rejection_or_close(
+    tmp_path: Path, model: str
+) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(fake.url, clip, model=model, timeout_s=0.5)
+        return await _both(fake, request, "none")
+
+    left, right, left_kinds, right_kinds = _serve(body)
+    for outcome, kinds in ((left, left_kinds), (right, right_kinds)):
+        assert not outcome.configured
+        assert outcome.error_detail is not None or outcome.protocol_errors
+        assert "session_update_assumed_at" not in outcome.protocol_extras.get(
+            "markers", {}
+        )
+        assert kinds == ["session.update"]
+
+
+@needs_engine
+def test_ack_none_waits_the_grace_before_streaming(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(fake.url, clip, model="no-update", timeout_s=0.5)
+        left, right, _, _ = await _both(fake, request, "none")
+        opened = [item.opened_at for item in fake.connections]
+        return left, right, opened
+
+    left, right, opened = _serve(body)
+    for outcome, opened_at in zip((left, right), opened, strict=True):
+        assert outcome.configured and outcome.transcript
+        assert outcome.chunk_send_times_s
+        assert outcome.chunk_send_times_s[0] - opened_at >= _GRACE_S
 
 
 # -- engine tier ----------------------------------------------------------
@@ -600,6 +655,7 @@ _GRACE_S = 0.1
         ("no-update", 0.3, _RATE),
         ("never-done", 0.3, _RATE),
         ("close-mid-stream", 0.6, _RATE),
+        ("no-update-slow-done", 0.3, _RATE),
     ],
 )
 def test_engine_matches_aiohttp_session_by_session(

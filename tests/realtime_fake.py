@@ -11,6 +11,8 @@ of a test:
 ``no-update``           never answers session.update
 ``never-done``          never sends transcription.done
 ``close-mid-stream``    closes the socket after ``CLOSE_AFTER`` appends
+``no-update-slow-done`` as ``no-update`` (vLLM core's handshake), and the
+                        final arrives ``SLOW_DONE_S`` after the final commit
 
 Every connection records the client's message types in order, the audio
 bytes it received, and when the socket closed, so a test can compare wire
@@ -28,6 +30,7 @@ from dataclasses import dataclass, field
 from aiohttp import WSMsgType, web
 
 DELTA_EVERY = 2
+SLOW_DONE_S = 0.4
 CLOSE_AFTER = 3
 
 
@@ -110,7 +113,7 @@ class FakeRealtime:
                         )
                     elif record.model == "close-before-update":
                         break
-                    elif record.model != "no-update":
+                    elif not record.model.startswith("no-update"):
                         await socket.send_str(
                             json.dumps({"type": "session.updated"})
                         )
@@ -118,6 +121,8 @@ class FakeRealtime:
                     if not event.get("final"):
                         started = True
                     elif record.model != "never-done":
+                        if record.model.endswith("slow-done"):
+                            await asyncio.sleep(SLOW_DONE_S)
                         await socket.send_str(
                             json.dumps(
                                 {
