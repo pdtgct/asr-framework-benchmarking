@@ -154,8 +154,8 @@ pub fn outcome_line(outcome: &SessionOutcome) -> Value {
     serde_json::json!({"op": "outcome", "outcome": outcome})
 }
 
-pub fn error_line(detail: &str) -> Value {
-    serde_json::json!({"op": "error", "detail": detail})
+pub fn error_line(label: Option<&str>, detail: &str) -> Value {
+    serde_json::json!({"op": "error", "label": label, "detail": detail})
 }
 
 #[cfg(test)]

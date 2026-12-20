@@ -40,6 +40,9 @@ class Connection:
     audio_bytes: int = 0
     opened_at: float = 0.0
     closed_at: float | None = None
+    #: The client's WebSocket close code; ``None`` when the client dropped
+    #: the connection without a Close frame.
+    close_code: int | None = None
 
 
 class FakeRealtime:
@@ -67,6 +70,7 @@ class FakeRealtime:
         """Stop listening."""
         if self._runner is not None:
             await self._runner.cleanup()
+            self._runner = None
 
     def open_at(self, instant: float) -> int:
         """Return how many sockets were open at a monotonic instant."""
@@ -142,6 +146,7 @@ class FakeRealtime:
                         await asyncio.sleep(0)
         finally:
             record.closed_at = time.monotonic()
+            record.close_code = socket.close_code
             await socket.close()
         return socket
 

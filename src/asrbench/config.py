@@ -136,6 +136,11 @@ class Binding:
     help: str
 
 
+#: Transport options that name something on the client host. A replay
+#: from a receipt drops them.
+LOCAL_TRANSPORT_OPTIONS = frozenset({"lane_engine_bin"})
+
+
 def _annotation(path: tuple[str, ...]) -> str:
     if path[:2] == ("workload", "clip"):
         model: type[Any] = ClipSpec
@@ -452,6 +457,17 @@ def resolve(
             raise ConfigError("receipt has no resolved_config object")
         loaded = config_from_mapping(resolved, complete=True)
         config = replace(loaded, run=replace(loaded.run, output_path=None))
+        # An executable path is the recording host's choice; a replay picks
+        # its own lane engine (PATH, or an override), never the receipt's.
+        if LOCAL_TRANSPORT_OPTIONS & config.target.transport_options.keys():
+            kept = {
+                key: value
+                for key, value in config.target.transport_options.items()
+                if key not in LOCAL_TRANSPORT_OPTIONS
+            }
+            config = replace(
+                config, target=replace(config.target, transport_options=kept)
+            )
         _reject_receipt_env(supplied, config.target.auth_env)
         base = config
     else:

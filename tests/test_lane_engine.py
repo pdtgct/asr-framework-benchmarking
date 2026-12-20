@@ -115,6 +115,46 @@ def _serve(
     return asyncio.run(main())
 
 
+_LAST_FAKE = FakeRealtime()
+
+
+def _serve_with(body: Callable[[FakeRealtime], Awaitable[Any]]) -> Any:
+    """Like :func:`_serve`; the fake stays readable as ``_LAST_FAKE``."""
+    global _LAST_FAKE
+
+    async def keep(fake: FakeRealtime) -> Any:
+        global _LAST_FAKE
+        _LAST_FAKE = fake
+        return await body(fake)
+
+    return _serve(keep)
+
+
+def test_both_clients_send_16k_only() -> None:
+    # The realtime dialect has no field that declares the rate, so the
+    # runner refuses an 8 kHz workload for either client.
+    assert LaneEngineAdapter.supported_sample_rates == frozenset({16_000})
+    assert not hasattr(RealtimeWebSocketAdapter, "supported_sample_rates")
+
+
+@needs_engine
+def test_engine_refuses_native_8k_itself(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3, 8_000)
+
+    async def body(fake: FakeRealtime) -> SessionOutcome:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            return await engine.run(_request(fake.url, clip, rate=8_000))
+        finally:
+            await engine.aclose()
+
+    outcome = _serve(body)
+    assert outcome.error_detail == (
+        "ConfigError: realtime-ws sends only 16000 Hz, not 8000"
+    )
+
+
 # Fields that hold times or client-specific residue. Everything else must
 # be equal between the two clients.
 _TIMED = {
@@ -138,6 +178,9 @@ def _comparable(outcome: SessionOutcome) -> dict[str, Any]:
         key: extras.get(key)
         for key in ("timed_out", "usage", "pacing_schedule")
     }
+    data["marker_keys"] = sorted(extras.get("markers", {}))
+    # Exception text names each client's own error type; only its
+    # presence is compared.
     data["has_error_detail"] = outcome.error_detail is not None
     data["n_sends"] = len(outcome.chunk_send_times_s or [])
     data["n_response_latencies"] = len(outcome.response_latencies_s)
@@ -315,7 +358,7 @@ async def _both(
     ("model", "seconds", "rate"),
     [
         ("ok", 0.45, _RATE),
-        ("ok", 0.45, 8_000),
+        ("refused", 0.3, _RATE),
         ("error-before-update", 0.3, _RATE),
         ("close-before-update", 0.3, _RATE),
         ("no-update", 0.3, _RATE),
@@ -329,9 +372,11 @@ def test_engine_matches_aiohttp_session_by_session(
     clip = _clip(tmp_path, seconds, rate)
 
     async def body(fake: FakeRealtime) -> Any:
-        request = _request(
-            fake.url, clip, model=model, rate=rate, timeout_s=0.5
-        )
+        url = fake.url
+        if model == "refused":
+            # Nothing listens on the port the fake had before it stopped.
+            await fake.stop()
+        request = _request(url, clip, model=model, rate=rate, timeout_s=0.5)
         return await _both(fake, request)
 
     left, right, left_kinds, right_kinds = _serve(body)
@@ -346,12 +391,15 @@ def test_engine_matches_aiohttp_session_by_session(
 
 
 @needs_engine
-def test_engine_cancel_closes_the_socket_before_returning(
+def test_engine_cancel_closes_the_socket_before_the_lane_reopens(
     tmp_path: Path,
 ) -> None:
     clip = _clip(tmp_path, 2.0)
+    short = _clip(tmp_path, 0.3)
 
-    async def body(fake: FakeRealtime) -> tuple[float, float | None]:
+    async def body(
+        fake: FakeRealtime,
+    ) -> tuple[float, SessionOutcome]:
         engine = LaneEngineAdapter(str(_BINARY))
         await engine.start()
         try:
@@ -360,16 +408,73 @@ def test_engine_cancel_closes_the_socket_before_returning(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            # The engine closed the socket before run() re-raised; give
-            # the server's handler a moment to record it.
             returned = time.monotonic()
-            await asyncio.sleep(0.05)
-            return returned, fake.connections[0].closed_at
+            # The lane's next session, as the runner would open it.
+            nxt = await engine.run(
+                _request(fake.url, short, label="t0-lane0-i1")
+            )
+            return returned, nxt
         finally:
             await engine.aclose()
 
-    returned, closed = _serve(body)
-    assert closed is not None and closed <= returned + 0.01
+    returned, nxt = _serve_with(body)
+    first, second = _LAST_FAKE.connections[:2]
+    assert first.closed_at is not None and first.closed_at <= returned
+    assert first.close_code == 1000
+    assert second.opened_at >= first.closed_at
+    assert nxt.transcript == "heard 9600"
+
+
+@needs_engine
+def test_engine_cancel_during_the_barrier_wait(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> None:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            waiting = CohortBarrier(2, timeout_s=30.0)
+            task = asyncio.create_task(
+                engine.run(_request(fake.url, clip), admission_barrier=waiting)
+            )
+            await asyncio.sleep(0.3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=6.0)
+            assert not engine._barrier_tasks
+        finally:
+            await engine.aclose()
+
+    _serve_with(body)
+    assert _LAST_FAKE.connections[0].close_code == 1000
+
+
+@needs_engine
+def test_engine_cancel_is_bounded_when_the_engine_stalls(
+    tmp_path: Path,
+) -> None:
+    clip = _clip(tmp_path, 3.0)
+
+    async def body(fake: FakeRealtime) -> float:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        assert engine._process is not None
+        pid = engine._process.pid
+        try:
+            task = asyncio.create_task(engine.run(_request(fake.url, clip)))
+            await asyncio.sleep(0.3)
+            os.kill(pid, signal.SIGSTOP)
+            began = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - began
+        finally:
+            os.kill(pid, signal.SIGCONT)
+            await engine.aclose()
+
+    waited = _serve_with(body)
+    assert waited < 7.0
 
 
 @needs_engine
@@ -441,10 +546,11 @@ def test_engine_death_fails_every_open_session_promptly(tmp_path: Path) -> None:
 
 
 @needs_engine
-def test_engine_shutdown_ends_open_sessions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("how", ["shutdown", "eof"])
+def test_engine_shutdown_ends_open_sessions(tmp_path: Path, how: str) -> None:
     clip = _clip(tmp_path, 5.0)
 
-    async def body(fake: FakeRealtime) -> list[float | None]:
+    async def body(fake: FakeRealtime) -> list[SessionOutcome]:
         engine = LaneEngineAdapter(str(_BINARY))
         await engine.start()
         tasks = [
@@ -454,25 +560,119 @@ def test_engine_shutdown_ends_open_sessions(tmp_path: Path) -> None:
             for i in range(3)
         ]
         await asyncio.sleep(0.3)
-        await asyncio.wait_for(engine.aclose(), timeout=5.0)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.sleep(0.05)
-        return [item.closed_at for item in fake.connections]
+        assert engine._process is not None and engine._process.stdin
+        if how == "shutdown":
+            await engine._write({"op": "shutdown"})
+        else:
+            engine._process.stdin.close()
+        outcomes = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+        await engine.aclose()
+        return list(outcomes)
 
-    closed = _serve(body)
-    assert len(closed) == 3 and all(item is not None for item in closed)
+    outcomes = _serve_with(body)
+    assert [item.protocol_extras.get("cancelled") for item in outcomes] == [
+        "shutdown"
+    ] * 3
+    assert all(item.close_code == 1000 for item in _LAST_FAKE.connections)
+
+
+@needs_engine
+def test_a_hello_mismatch_refuses_the_run(tmp_path: Path) -> None:
+    fake_engine = tmp_path / "old-engine"
+    fake_engine.write_text(
+        "#!/bin/sh\nread line\n"
+        'echo \'{"op":"hello","protocol":0,"clock":"x","now_s":0}\'\n'
+        "sleep 5\n"
+    )
+    fake_engine.chmod(0o755)
+    config = resolve(
+        env={},
+        overrides={
+            ("target", "transport"): "realtime-ws",
+            ("target", "checkpoint_id"): "declared-weights",
+            ("target", "transport_options"): {
+                "client": "lane-engine",
+                "lane_engine_bin": str(fake_engine),
+            },
+        },
+    )
+    with pytest.raises(ConfigError, match="protocol 0"):
+        asyncio.run(
+            run_benchmark(
+                config,
+                hardware=collect_hardware(FixedProbe(None)),
+                git_state=GitState(commit="u", dirty=False, available=False),
+                materialize_dir=tmp_path,
+                env={},
+            )
+        )
+
+
+def test_a_replay_drops_the_engine_path(tmp_path: Path) -> None:
+    import json as _json
+
+    from asrbench.config import config_to_dict
+    from asrbench.definitions import SCHEMA_VERSION
+
+    config = resolve(
+        env={},
+        overrides={
+            ("target", "transport"): "realtime-ws",
+            ("target", "checkpoint_id"): "declared-weights",
+            ("target", "transport_options"): {
+                "client": "lane-engine",
+                "lane_engine_bin": "/recording/host/asrbench-load",
+            },
+        },
+    )
+    receipt = tmp_path / "r.json"
+    receipt.write_text(
+        _json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "resolved_config": config_to_dict(config),
+            }
+        )
+    )
+    replayed = resolve(env={}, from_receipt=receipt)
+    assert replayed.target.transport_options == {"client": "lane-engine"}
+
+
+def test_aiohttp_admits_more_than_100_lanes(tmp_path: Path) -> None:
+    receipt = _serve_with(_lanes_body(tmp_path, 128, {"client": "aiohttp"}))
+    reduction = receipt["trials"][0]["reduction"]
+    assert reduction["counts"]["completed"] == 128
+    assert reduction["achieved_concurrency"]["peak"] == 128
 
 
 @needs_engine
 def test_engine_paces_256_lanes(tmp_path: Path) -> None:
+    options = {"client": "lane-engine", "lane_engine_bin": str(_BINARY)}
+    receipt = _serve_with(_lanes_body(tmp_path, 256, options))
+    reduction = receipt["trials"][0]["reduction"]
+    assert (
+        receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
+    )
+    assert reduction["counts"]["completed"] == 256
+    assert reduction["achieved_concurrency"]["peak"] == 256
+    fidelity = reduction["pacing_fidelity"]
+    if sys.platform == "linux":
+        assert fidelity["validity"] == "paced"
+    else:
+        # macOS timer coalescing adds about 3 ms to every wake-up, one
+        # lane or 256, for either client; the 5 ms floor is a Linux bound.
+        assert fidelity["validity"] in {"paced", "pacing_lagged"}
+
+
+def _lanes_body(
+    tmp_path: Path, lanes: int, options: dict[str, str]
+) -> Callable[[FakeRealtime], Awaitable[dict[str, Any]]]:
     async def body(fake: FakeRealtime) -> dict[str, Any]:
         config = resolve(
             env={},
             overrides={
-                ("workload", "lanes"): 256,
-                ("workload", "population"): [{"lanes": 256}],
+                ("workload", "lanes"): lanes,
+                ("workload", "population"): [{"lanes": lanes}],
                 ("workload", "iterations"): 1,
                 ("workload", "warmup"): 0,
                 ("workload", "trials"): 1,
@@ -483,10 +683,7 @@ def test_engine_paces_256_lanes(tmp_path: Path) -> None:
                 ("target", "endpoint_url"): fake.url,
                 ("target", "model"): "ok",
                 ("target", "checkpoint_id"): "declared-weights",
-                ("target", "transport_options"): {
-                    "client": "lane-engine",
-                    "lane_engine_bin": str(_BINARY),
-                },
+                ("target", "transport_options"): options,
                 (
                     "run",
                     "pass_policy",
@@ -503,17 +700,4 @@ def test_engine_paces_256_lanes(tmp_path: Path) -> None:
         )
         return receipt
 
-    receipt = _serve(body)
-    reduction = receipt["trials"][0]["reduction"]
-    assert (
-        receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
-    )
-    assert reduction["counts"]["completed"] == 256
-    assert reduction["achieved_concurrency"]["peak"] == 256
-    fidelity = reduction["pacing_fidelity"]
-    if sys.platform == "linux":
-        assert fidelity["validity"] == "paced"
-    else:
-        # macOS timer coalescing adds about 3 ms to every wake-up, one
-        # lane or 256, for either client; the 5 ms floor is a Linux bound.
-        assert fidelity["validity"] in {"paced", "pacing_lagged"}
+    return body

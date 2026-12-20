@@ -112,7 +112,12 @@ class RealtimeWebSocketAdapter:
 
     def _client(self) -> aiohttp.ClientSession:
         if self._session is None:
-            self._session = aiohttp.ClientSession()
+            # No connection limit: aiohttp's default of 100 would hold
+            # lanes past the 100th at connect while the rest wait at the
+            # cohort barrier.
+            self._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=0)
+            )
         return self._session
 
     async def run(

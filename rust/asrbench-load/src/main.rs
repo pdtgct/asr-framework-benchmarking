@@ -43,14 +43,19 @@ async fn main() {
 
     let mut controls: HashMap<String, Controls> = HashMap::new();
     let mut sessions = JoinSet::new();
-    let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<String>();
+    // A session publishes its outcome through this loop, which retires the
+    // session's controls first: a later line for that label finds nothing.
+    let (finished_tx, mut finished_rx) =
+        mpsc::unbounded_channel::<(String, protocol::SessionOutcome)>();
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut greeted = false;
 
     loop {
         tokio::select! {
-            Some(label) = finished_rx.recv() => {
+            Some((label, outcome)) = finished_rx.recv() => {
                 controls.remove(&label);
+                let _ = lines_tx.send(protocol::outcome_line(&outcome));
+                while sessions.try_join_next().is_some() {}
             }
             line = input.next_line() => {
                 let line = match line {
@@ -64,14 +69,22 @@ async fn main() {
                 let message = match serde_json::from_str::<Inbound>(&line) {
                     Ok(message) => message,
                     Err(error) => {
-                        let _ = lines_tx.send(protocol::error_line(&format!("unreadable line: {error}")));
+                        // Name the session when the line names one, so the
+                        // adapter fails that session instead of waiting.
+                        let label = serde_json::from_str::<Value>(&line).ok().and_then(|v| {
+                            v.pointer("/request/label").and_then(Value::as_str).map(str::to_string)
+                        });
+                        let _ = lines_tx.send(protocol::error_line(
+                            label.as_deref(),
+                            &format!("unreadable line: {error}"),
+                        ));
                         continue;
                     }
                 };
                 match message {
                     Inbound::Hello { protocol } => {
                         if protocol != PROTOCOL {
-                            let _ = lines_tx.send(protocol::error_line(&format!(
+                            let _ = lines_tx.send(protocol::error_line(None, &format!(
                                 "protocol {protocol} requested; this engine speaks {PROTOCOL}"
                             )));
                             break;
@@ -81,13 +94,17 @@ async fn main() {
                     }
                     Inbound::Session { request, barrier } => {
                         if !greeted {
-                            let _ = lines_tx.send(protocol::error_line("session before hello"));
+                            let _ = lines_tx.send(protocol::error_line(
+                                Some(&request.label),
+                                "session before hello",
+                            ));
                             continue;
                         }
                         if controls.contains_key(&request.label) {
-                            let _ = lines_tx.send(protocol::error_line(&format!(
-                                "duplicate open label {}", request.label
-                            )));
+                            let _ = lines_tx.send(protocol::error_line(
+                                Some(&request.label),
+                                "duplicate open label",
+                            ));
                             continue;
                         }
                         let (release_tx, release_rx) = oneshot::channel();
@@ -97,9 +114,8 @@ async fn main() {
                         let lines = lines_tx.clone();
                         let finished = finished_tx.clone();
                         sessions.spawn(async move {
-                            let outcome = session::run(request, barrier, lines.clone(), release_rx, stop_rx).await;
-                            let _ = lines.send(protocol::outcome_line(&outcome));
-                            let _ = finished.send(label);
+                            let outcome = session::run(request, barrier, lines, release_rx, stop_rx).await;
+                            let _ = finished.send((label, outcome));
                         });
                     }
                     Inbound::Release { label, markers } => {
@@ -123,11 +139,30 @@ async fn main() {
         }
     }
 
-    // Shutdown, or the adapter went away: no load continues.
-    for (_, control) in controls.drain() {
+    // Shutdown, or the adapter went away: no load continues. Controls stay
+    // alive until every session has published, so a session waiting on its
+    // release sees the cancel, not a closed channel.
+    for control in controls.values() {
         let _ = control.stop.send(session::Stop::Cancel("shutdown".into()));
     }
-    while sessions.join_next().await.is_some() {}
+    drop(finished_tx);
+    while !sessions.is_empty() || !finished_rx.is_empty() {
+        tokio::select! {
+            Some((label, outcome)) = finished_rx.recv() => {
+                controls.remove(&label);
+                let _ = lines_tx.send(protocol::outcome_line(&outcome));
+            }
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                if joined.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    while let Ok((_, outcome)) = finished_rx.try_recv() {
+        let _ = lines_tx.send(protocol::outcome_line(&outcome));
+    }
+    drop(controls);
     drop(lines_tx);
     let _ = writer.await;
 }

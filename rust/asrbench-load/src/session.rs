@@ -11,19 +11,28 @@
 //! S->C  transcription.delta, transcription.done, error
 //! ```
 //!
-//! Pacing differs on purpose: chunk i is sent no earlier than stream start
-//! plus i times `chunk_ms` plus the duration of chunk i (the `riva-grpc`
-//! schedule), so a late wake-up does not delay every later chunk.
+//! Pacing follows `REALTIME_PACING_SCHEDULE_DEFINITION` in
+//! `asrbench.definitions`, which both realtime-ws clients share.
+//!
+//! Known divergences from the aiohttp client, none reachable from a
+//! conforming server: a text frame that is not JSON is skipped here where
+//! the aiohttp reader stops, and a non-string `text` is stored as its JSON
+//! rendering where the aiohttp client stores the object.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::audio;
 use crate::clock::{now_s, sleep_until_s, utc_timestamp};
@@ -47,8 +56,6 @@ pub enum Stop {
 #[derive(Default)]
 struct Shared {
     outcome: SessionOutcome,
-    first_append_at: Option<f64>,
-    latest_append_at: Option<f64>,
     final_commit_at: Option<f64>,
 }
 
@@ -59,12 +66,37 @@ struct Flags {
     done: bool,
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+/// The socket's two halves. `run` tears them down on every path, so a
+/// session's socket is closed before its outcome is published.
+#[derive(Default)]
+struct Socket {
+    sink: Option<Sink>,
+    reader: Option<JoinHandle<()>>,
+}
+
+type SharedSocket = Arc<tokio::sync::Mutex<Socket>>;
+
+/// Bound on sending a Close frame while tearing a session down.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Python truthiness of a JSON value, as `realtime_ws.py` tests `delta`.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
     }
+}
+
+/// When a chunk `frame_ms` long, scheduled `scheduled_ms` after stream start,
+/// may be sent.
+pub fn pace_target(start_s: f64, scheduled_ms: f64, frame_ms: f64) -> f64 {
+    start_s + (scheduled_ms + frame_ms) / 1000.0
 }
 
 /// Drive one session and return what was observed. Never fails: every
@@ -93,7 +125,13 @@ pub async fn run(
         ..Default::default()
     }));
 
-    let refusal = if request.lifecycle != "full" {
+    let refusal = if request.sample_rate_hertz != 16_000 {
+        // The realtime dialect has no field that declares the rate.
+        Some(format!(
+            "realtime-ws sends only 16000 Hz, not {}",
+            request.sample_rate_hertz
+        ))
+    } else if request.lifecycle != "full" {
         Some(format!(
             "lane engine supports lifecycle full only, not {:?}",
             request.lifecycle
@@ -116,10 +154,34 @@ pub async fn run(
         return shared.outcome.clone();
     }
 
+    let socket = SharedSocket::default();
     let result = tokio::select! {
-        result = drive(&request, barrier, &shared, &lines, release) => Ok(result),
+        biased;
+        result = drive(&request, barrier, &shared, &lines, release, &socket) => Ok(result),
         Some(reason) = stop.recv() => Err(reason),
     };
+    // `drive` is dropped by now. Send a Close frame, then join the reader,
+    // before the outcome leaves this function.
+    let (sink, reader) = {
+        let mut socket = socket.lock().await;
+        (socket.sink.take(), socket.reader.take())
+    };
+    if let Some(mut sink) = sink {
+        // Code 1000 (normal closure), as aiohttp's client sends.
+        let frame = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        };
+        let close = async {
+            sink.send(Message::Close(Some(frame))).await?;
+            sink.close().await
+        };
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+    }
+    if let Some(reader) = reader {
+        reader.abort();
+        let _ = reader.await;
+    }
     let mut guard = shared.lock().unwrap();
     let outcome = &mut guard.outcome;
     match result {
@@ -158,6 +220,7 @@ async fn drive(
     shared: &Arc<Mutex<Shared>>,
     lines: &mpsc::UnboundedSender<Value>,
     release: oneshot::Receiver<Release>,
+    socket: &SharedSocket,
 ) -> Result<(), String> {
     let pcm = audio::read_pcm16(Path::new(&request.clip_path), request.sample_rate_hertz)
         .map_err(|e| format!("SystemExit: {e}"))?;
@@ -168,11 +231,12 @@ async fn drive(
     let (ws, _) = tokio_tungstenite::connect_async(request.endpoint_url.as_str())
         .await
         .map_err(|e| format!("WebSocketError: {e}"))?;
-    let (mut sink, mut stream) = ws.split();
+    let (sink, mut stream) = ws.split();
+    socket.lock().await.sink = Some(sink);
     let (flags_tx, mut flags) = watch::channel(Flags::default());
 
     let reader_shared = shared.clone();
-    let reader = AbortOnDrop(tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         while let Some(message) = stream.next().await {
             let arrival = now_s();
             let Ok(Message::Text(text)) = message else {
@@ -199,15 +263,19 @@ async fn drive(
                 }
                 Some("transcription.delta") => {
                     state.outcome.interim_count += 1;
-                    let nonempty =
-                        matches!(event.get("delta"), Some(Value::String(d)) if !d.is_empty());
-                    if nonempty {
+                    if truthy(event.get("delta")) {
+                        // The sender can stamp a later chunk between this
+                        // arrival and the lock: read only sends at or before
+                        // the arrival, so no latency is negative.
+                        let sends = state.outcome.chunk_send_times_s.as_deref().unwrap_or(&[]);
+                        let first = sends.first().copied().filter(|t| *t <= arrival);
+                        let latest = sends.iter().rev().copied().find(|t| *t <= arrival);
                         if state.outcome.ttfs_s.is_none() {
-                            if let Some(first) = state.first_append_at {
+                            if let Some(first) = first {
                                 state.outcome.ttfs_s = Some(arrival - first);
                             }
                         }
-                        if let Some(latest) = state.latest_append_at {
+                        if let Some(latest) = latest {
                             state.outcome.response_latencies_s.push(arrival - latest);
                         }
                     }
@@ -255,13 +323,14 @@ async fn drive(
             f.handshake_complete = true;
             f.done = true;
         });
-    }));
+    });
+    socket.lock().await.reader = Some(reader);
 
     let mut update = json!({"type": "session.update", "model": request.model});
     if let Some(cadence) = request.cadence_ms {
         update["cadence"] = Value::String(format!("{cadence}ms"));
     }
-    send(&mut sink, &update).await?;
+    send(socket, &update).await?;
 
     let timeout = std::time::Duration::from_secs_f64(request.timeout_s);
     if tokio::time::timeout(timeout, flags.wait_for(|f| f.handshake_complete))
@@ -279,7 +348,6 @@ async fn drive(
         );
     }
     if !flags.borrow().updated {
-        drop(reader);
         return Ok(());
     }
 
@@ -298,7 +366,7 @@ async fn drive(
 
     // The non-final commit is what starts generation.
     send(
-        &mut sink,
+        socket,
         &json!({"type": "input_audio_buffer.commit", "final": false}),
     )
     .await?;
@@ -320,7 +388,7 @@ async fn drive(
     for frame in &frames {
         if request.pace {
             let frame_ms = audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0;
-            sleep_until_s(start + (scheduled_ms + frame_ms) / 1000.0).await;
+            sleep_until_s(pace_target(start, scheduled_ms, frame_ms)).await;
             scheduled_ms += request.chunk_ms as f64;
         }
         if flags.borrow().done {
@@ -330,14 +398,12 @@ async fn drive(
         let sent = now_s();
         {
             let mut state = shared.lock().unwrap();
-            if state.first_append_at.is_none() {
-                state.first_append_at = Some(sent);
+            if state.outcome.first_audio_sent_s.is_none() {
                 state.outcome.first_audio_sent_s = Some(sent);
                 state
                     .outcome
                     .marker("first_audio_at", Value::String(utc_timestamp()));
             }
-            state.latest_append_at = Some(sent);
             state.outcome.last_audio_sent_s = Some(sent);
             if let Some(times) = state.outcome.chunk_send_times_s.as_mut() {
                 times.push(sent);
@@ -347,13 +413,13 @@ async fn drive(
             "type": "input_audio_buffer.append",
             "audio": base64::engine::general_purpose::STANDARD.encode(frame),
         });
-        send(&mut sink, &payload).await?;
+        send(socket, &payload).await?;
     }
 
     if streamed {
         shared.lock().unwrap().final_commit_at = Some(now_s());
         send(
-            &mut sink,
+            socket,
             &json!({"type": "input_audio_buffer.commit", "final": true}),
         )
         .await?;
@@ -369,17 +435,44 @@ async fn drive(
                 .insert("timed_out".into(), Value::Bool(true));
         }
     }
-    drop(reader);
-    let _ = sink.close().await;
     Ok(())
 }
 
-async fn send<S>(sink: &mut S, payload: &Value) -> Result<(), String>
-where
-    S: SinkExt<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
+async fn send(socket: &SharedSocket, payload: &Value) -> Result<(), String> {
+    let mut socket = socket.lock().await;
+    let sink = socket
+        .sink
+        .as_mut()
+        .ok_or_else(|| "WebSocketError: socket closed".to_string())?;
     sink.send(Message::Text(payload.to_string().into()))
         .await
         .map_err(|e| format!("WebSocketError: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_target_follows_the_absolute_schedule() {
+        // 80 ms chunks; the last chunk is 50 ms long.
+        let mut scheduled = 0.0;
+        let mut targets = Vec::new();
+        for frame_ms in [80.0, 80.0, 50.0] {
+            targets.push(pace_target(10.0, scheduled, frame_ms));
+            scheduled += 80.0;
+        }
+        for (got, want) in targets.iter().zip([10.08, 10.16, 10.21]) {
+            assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        }
+    }
+
+    #[test]
+    fn truthiness_matches_python() {
+        assert!(!truthy(None));
+        assert!(!truthy(Some(&json!(""))));
+        assert!(truthy(Some(&json!("a"))));
+        assert!(!truthy(Some(&json!(0))));
+        assert!(truthy(Some(&json!([1]))));
+    }
 }

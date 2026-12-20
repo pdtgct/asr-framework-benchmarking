@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import importlib.util
 import json
 import time
 from pathlib import Path
@@ -272,8 +273,8 @@ def test_realtime_ws_clients_are_built_by_the_runner(
             },
         ).target
 
-    built = load_adapter(target({}))
-    assert built.name == "realtime-ws"
+    if importlib.util.find_spec("aiohttp") is not None:
+        assert load_adapter(target({})).name == "realtime-ws"
     with pytest.raises(ConfigError, match="not aiohttp or lane-engine"):
         load_adapter(target({"client": "curl"}))
     with pytest.raises(ConfigError, match="not found"):

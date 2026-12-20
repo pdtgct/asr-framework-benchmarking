@@ -31,7 +31,10 @@ EXPECTED_CLOCK = {
     "darwin": "CLOCK_UPTIME_RAW",
 }.get(os.uname().sysname.lower(), "CLOCK_MONOTONIC")
 HELLO_TIMEOUT_S = 10.0
+#: Bound on writing ``cancel`` and reading the session's outcome, together.
 CANCEL_ACK_TIMEOUT_S = 5.0
+#: Bound on writing ``shutdown``; then on the process exiting.
+SHUTDOWN_WRITE_TIMEOUT_S = 2.0
 CLOSE_TIMEOUT_S = 10.0
 _OUTCOME_FIELDS = frozenset(item.name for item in fields(SessionOutcome))
 #: Stream buffer limit: an outcome line carries every interim latency.
@@ -46,9 +49,10 @@ class LaneEngineAdapter:
     """Drives ``/v1/realtime`` sessions through ``asrbench-load``."""
 
     name = "realtime-ws/lane-engine"
-    #: Same contract as :class:`RealtimeWebSocketAdapter`.
+    #: Same contract as :class:`RealtimeWebSocketAdapter`: the dialect has
+    #: no field that declares the rate, so only 16 kHz is sent.
     supported_workload_options: frozenset[str] = frozenset()
-    supported_sample_rates = frozenset({8_000, 16_000})
+    supported_sample_rates = frozenset({16_000})
 
     def __init__(self, binary: str) -> None:
         """Store the engine path; :meth:`start` launches it."""
@@ -58,7 +62,8 @@ class LaneEngineAdapter:
         self._write_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[SessionOutcome]] = {}
         self._barriers: dict[str, SessionAdmissionBarrier] = {}
-        self._barrier_tasks: set[asyncio.Task[None]] = set()
+        self._barrier_tasks: dict[str, asyncio.Task[None]] = {}
+        self._start_lock = asyncio.Lock()
         self._dead: str | None = None
         self._clock_record: dict[str, Any] = {}
         #: Outcomes for a label with no waiting session; never matched.
@@ -92,8 +97,11 @@ class LaneEngineAdapter:
             ConfigError: The engine does not answer, speaks another
                 protocol, or reads another clock.
         """
-        if self._process is not None:
-            return
+        async with self._start_lock:
+            if self._process is None:
+                await self._launch()
+
+    async def _launch(self) -> None:
         self._process = await asyncio.create_subprocess_exec(
             self._binary,
             stdin=asyncio.subprocess.PIPE,
@@ -129,6 +137,7 @@ class LaneEngineAdapter:
             "python_clock": time.get_clock_info("monotonic").implementation,
         }
         self._reader = asyncio.create_task(self._read())
+        self._reader.add_done_callback(self._reader_ended)
 
     async def run(
         self,
@@ -155,6 +164,7 @@ class LaneEngineAdapter:
             self._barriers[label] = admission_barrier
         payload = asdict(request)
         payload["clip_path"] = str(request.clip_path)
+        written = False
         try:
             await self._write(
                 {
@@ -163,20 +173,19 @@ class LaneEngineAdapter:
                     "barrier": admission_barrier is not None,
                 }
             )
+            written = True
             return await asyncio.shield(future)
         except asyncio.CancelledError:
             # The runner's hang guard fired. Stop the engine session and
-            # wait, bounded, for it to close the socket before the lane
-            # opens its next session.
-            with contextlib.suppress(Exception):
-                await asyncio.shield(
-                    self._write(
-                        {"op": "cancel", "label": label, "reason": "cancelled"}
+            # wait for its outcome, which the engine publishes only after
+            # closing the socket, before the lane opens its next session.
+            # One bound covers the write and the wait.
+            if written:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.shield(self._cancel_and_wait(label, future)),
+                        timeout=CANCEL_ACK_TIMEOUT_S,
                     )
-                )
-                await asyncio.wait_for(
-                    asyncio.shield(future), timeout=CANCEL_ACK_TIMEOUT_S
-                )
             raise
         except (BrokenPipeError, ConnectionResetError) as error:
             self._fail_all(f"lane engine pipe closed: {error}")
@@ -184,6 +193,17 @@ class LaneEngineAdapter:
         finally:
             self._pending.pop(label, None)
             self._barriers.pop(label, None)
+            task = self._barrier_tasks.pop(label, None)
+            if task is not None:
+                task.cancel()
+
+    async def _cancel_and_wait(
+        self, label: str, future: asyncio.Future[SessionOutcome]
+    ) -> None:
+        await self._write(
+            {"op": "cancel", "label": label, "reason": "cancelled"}
+        )
+        await future
 
     async def aclose(self) -> None:
         """Shut the engine down, then kill it if it does not exit."""
@@ -191,7 +211,10 @@ class LaneEngineAdapter:
         if process is None:
             return
         with contextlib.suppress(Exception):
-            await self._write({"op": "shutdown"})
+            await asyncio.wait_for(
+                self._write({"op": "shutdown"}),
+                timeout=SHUTDOWN_WRITE_TIMEOUT_S,
+            )
         if process.stdin is not None:
             with contextlib.suppress(Exception):
                 process.stdin.close()
@@ -202,8 +225,9 @@ class LaneEngineAdapter:
         if self._reader is not None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(self._reader, timeout=CLOSE_TIMEOUT_S)
-        for task in list(self._barrier_tasks):
+        for task in list(self._barrier_tasks.values()):
             task.cancel()
+        self._barrier_tasks.clear()
 
     async def _write(self, message: dict[str, Any]) -> None:
         process = self._process
@@ -223,21 +247,42 @@ class LaneEngineAdapter:
                 if not line:
                     break
                 message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise LaneEngineError(f"not an object: {line!r}")
                 op = message.get("op")
                 if op == "outcome":
                     self._deliver(message["outcome"])
                 elif op == "admitted":
                     self._admit(str(message["label"]))
                 elif op == "error":
-                    self.engine_errors.append(str(message.get("detail")))
-        except (ValueError, KeyError) as error:
-            self._fail_all(f"lane engine protocol error: {error}")
+                    self._engine_error(message)
+        except Exception as error:  # noqa: BLE001 - any breakage ends the run
+            self._fail_all(f"lane engine protocol error: {error!r}")
             await self._kill()
             return
         code = await process.wait()
         self._fail_all(f"lane engine exited with code {code}")
 
+    def _reader_ended(self, task: asyncio.Task[None]) -> None:
+        # However the reader ended, no later outcome can arrive.
+        if task.cancelled():
+            self._fail_all("lane engine reader cancelled")
+        elif task.exception() is not None:
+            self._fail_all(f"lane engine reader failed: {task.exception()!r}")
+        else:
+            self._fail_all(self._dead or "lane engine reader ended")
+
+    def _engine_error(self, message: dict[str, Any]) -> None:
+        detail = str(message.get("detail"))
+        self.engine_errors.append(detail)
+        label = message.get("label")
+        future = self._pending.get(str(label)) if label is not None else None
+        if future is not None and not future.done():
+            future.set_exception(LaneEngineError(detail))
+
     def _deliver(self, raw: dict[str, Any]) -> None:
+        if not isinstance(raw, dict):
+            raise LaneEngineError(f"outcome is not an object: {raw!r}")
         label = str(raw.get("label"))
         future = self._pending.get(label)
         if future is None or future.done():
@@ -254,9 +299,9 @@ class LaneEngineAdapter:
         barrier = self._barriers.get(label)
         if barrier is None:
             return
-        task = asyncio.create_task(self._await_barrier(label, barrier))
-        self._barrier_tasks.add(task)
-        task.add_done_callback(self._barrier_tasks.discard)
+        self._barrier_tasks[label] = asyncio.create_task(
+            self._await_barrier(label, barrier)
+        )
 
     async def _await_barrier(
         self, label: str, barrier: SessionAdmissionBarrier

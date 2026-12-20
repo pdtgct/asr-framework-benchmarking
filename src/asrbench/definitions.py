@@ -307,7 +307,8 @@ REALTIME_PACING_SCHEDULE = RIVA_PACING_SCHEDULE
 REALTIME_PACING_SCHEDULE_DEFINITION = (
     "realtime-ws paces against an absolute schedule from stream start, "
     "with either client: stream start is taken after the cohort barrier "
-    "release and the non-final start commit; chunk i is sent no earlier "
+    "release and, for lifecycles that send the start commit first (full, "
+    "disconnect, abort), after that commit; chunk i is sent no earlier "
     "than stream start plus i times chunk_ms plus the duration of chunk "
     "i; the final commit is sent immediately after the last chunk. Before "
     "measurement semantics 7 the aiohttp client slept chunk_ms after "

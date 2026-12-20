@@ -63,6 +63,9 @@ jobs:
         working-directory: rust
         # rust-toolchain.toml pins the channel; rustup installs it here.
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - name: Rust checks
         working-directory: rust

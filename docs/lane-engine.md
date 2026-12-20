@@ -23,7 +23,8 @@ standard library (`asyncio` subprocesses), so `tests/test_core_boundary.py` need
 extra.
 
 The first transport is `realtime-ws`, the dialect in `asrbench.adapters.realtime_ws`,
-lifecycle `full`, workload mode `streaming`, 16 kHz and 8 kHz audio. The engine refuses
+lifecycle `full`, workload mode `streaming`, 16 kHz audio only (the dialect has no field
+that declares the sample rate). The engine refuses
 any other lifecycle or mode in the session's outcome; the adapter declares
 `supported_workload_options` and `supported_sample_rates` as the `aiohttp` adapter does,
 so the runner refuses unsent options before any session starts.
@@ -80,9 +81,10 @@ Dispatch rules:
   the barrier wait, while streaming, or while waiting for the final. The engine closes
   the socket and emits the session's `outcome`.
 - When the runner cancels `adapter.run` (the hang guard in `runner._session`), the
-  adapter writes `cancel`, waits up to 5 s, shielded, for that label's `outcome`, discards
-  it, and re-raises the cancellation. The next session on that lane therefore starts
-  only after the engine closed the previous socket, or after 5 s.
+  adapter writes `cancel`, waits up to `CANCEL_ACK_TIMEOUT_S` (5 s), shielded, for that
+  label's `outcome`, discards it, and re-raises the cancellation. The next session on
+  that lane therefore starts only after the engine sent a Close frame (code 1000) on the previous socket, or after
+  `CANCEL_ACK_TIMEOUT_S`.
 - An `outcome` for a label with no waiting `run` is counted in the adapter's
   `stray_outcomes` and never matched to another session.
 
@@ -90,7 +92,7 @@ Dispatch rules:
 
 - **Start-up.** `run_benchmark` awaits the adapter's optional `start()` before the first
   trial. `start()` launches the engine with standard error inherited, takes
-  `t0 = time.monotonic()`, writes `hello`, reads the reply within 10 s, takes `t1`, and
+  `t0 = time.monotonic()`, writes `hello`, reads the reply within `HELLO_TIMEOUT_S` (10 s), takes `t1`, and
   raises `ConfigError` unless the protocol matches, `clock` is the clock named below, and
   `t0 <= now_s <= t1`. A refused start refuses the run; it does not produce failed
   sessions.
@@ -99,8 +101,8 @@ Dispatch rules:
   `run` does the same without writing.
 - **Python exit.** End of file on the engine's standard input is `shutdown`: the engine
   cancels every open session, so no load continues against the server.
-- **Close.** `aclose` writes `shutdown`, waits up to 10 s for the process to exit, then
-  kills it and reaps it.
+- **Close.** `aclose` writes `shutdown` within `SHUTDOWN_WRITE_TIMEOUT_S` (2 s), waits up
+  to `CLOSE_TIMEOUT_S` (10 s) for the process to exit, then kills it and reaps it.
 
 ## Clock
 
@@ -152,7 +154,7 @@ re-run its baseline.
    scripted server serves the same sessions to both clients. Per session label: equal
    transcript, outcome accounting, protocol errors and outcome flags; times equal within a
    tolerance; equal wire order of client messages. Cases: a clip whose last chunk is
-   short, 8 kHz input, many concurrent admissions through the barrier, a barrier timeout,
+   short, 8 kHz input (refused by both clients), many concurrent admissions through the barrier, a barrier timeout,
    a `session.updated` timeout, a protocol error before `session.updated`, a socket closed
    by the server, a hang-guard cancel mid-stream (the server sees the socket close before
    the lane's next session opens), an engine killed mid-session (every lane gets an
