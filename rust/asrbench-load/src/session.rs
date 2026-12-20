@@ -347,13 +347,32 @@ async fn drive(
                     if !flags_tx.borrow().updated {
                         flags_tx.send_modify(|f| f.handshake_complete = true);
                     }
+                    if state.outcome.has_marker("session_update_assumed_at")
+                        && state.outcome.interim_count == 0
+                    {
+                        // An error after an assumed update and before any
+                        // delta withdraws it. The first rejection keeps its
+                        // time.
+                        state.outcome.configured = false;
+                        if !state
+                            .outcome
+                            .has_marker("session_update_rejected_after_grace_at")
+                        {
+                            state.outcome.marker(
+                                "session_update_rejected_after_grace_at",
+                                Value::String(utc_timestamp()),
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         let mut state = reader_shared.lock().unwrap();
-        let updated = flags_tx.borrow().updated;
-        if !updated
+        // `configured` is set by `session.updated`, or when `session_ack`
+        // `none` assumed the update after its grace.
+        let configured = state.outcome.configured;
+        if !configured
             && state.outcome.protocol_errors.is_empty()
             && !state.outcome.protocol_extras.contains_key("exception")
         {
@@ -383,22 +402,53 @@ async fn drive(
     }
     send(socket, &update).await?;
 
+    let ack_none = request.session_ack == "none";
+    let mut assumed = false;
     let timeout = std::time::Duration::from_secs_f64(request.timeout_s);
-    if tokio::time::timeout(timeout, flags.wait_for(|f| f.handshake_complete))
+    // Under `none` the handshake waits only the grace; the final still
+    // waits `timeout_s`.
+    let handshake_timeout = if ack_none {
+        std::time::Duration::from_secs_f64(request.session_ack_grace_s)
+    } else {
+        timeout
+    };
+    if tokio::time::timeout(handshake_timeout, flags.wait_for(|f| f.handshake_complete))
         .await
         .is_err()
     {
         let mut state = shared.lock().unwrap();
-        state
-            .outcome
-            .protocol_extras
-            .insert("timed_out".into(), Value::Bool(true));
-        state.outcome.protocol_extras.insert(
-            "exception".into(),
-            Value::String("TimeoutError: session.updated was not received".into()),
-        );
+        // Recheck under the lock: an error or a close that the reader
+        // recorded after the timeout fired is a rejection, not silence.
+        let silent = !flags.borrow().handshake_complete
+            && state.outcome.protocol_errors.is_empty()
+            && !state.outcome.protocol_extras.contains_key("exception");
+        if ack_none && !silent {
+            // The failure path below returns without streaming.
+        } else if ack_none {
+            // No rejection within the grace: the server took the update.
+            // Admission is inferred, not reported.
+            state.outcome.configured = true;
+            state
+                .outcome
+                .marker("session_update_assumed_at", Value::String(utc_timestamp()));
+            assumed = true;
+        } else if !flags.borrow().updated {
+            // A `session.updated` that lands after the timeout fired is an
+            // acceptance, not a timeout.
+            state
+                .outcome
+                .protocol_extras
+                .insert("timed_out".into(), Value::Bool(true));
+            state.outcome.protocol_extras.insert(
+                "exception".into(),
+                Value::String("TimeoutError: session.updated was not received".into()),
+            );
+            // Return under the lock: a `session.updated` the reader sets
+            // after this must not start a timed-out session.
+            return Ok(());
+        }
     }
-    if !flags.borrow().updated {
+    if !(flags.borrow().updated || assumed) {
         return Ok(());
     }
 
@@ -413,6 +463,11 @@ async fn drive(
         for (key, value) in markers {
             state.outcome.marker(&key, value);
         }
+    }
+    if !shared.lock().unwrap().outcome.configured {
+        // A late rejection withdrew the assumed update while the session
+        // waited: do not start streaming.
+        return Ok(());
     }
 
     // The non-final commit is what starts generation.

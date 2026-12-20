@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const PROTOCOL: u32 = 1;
+/// 2 adds `session_ack` and `session_ack_grace_s` to `session`: an engine
+/// that speaks 1 would ignore them.
+pub const PROTOCOL: u32 = 2;
 
 /// Clock constants, verbatim from `asrbench.outcome`.
 pub const NATIVE_LATENCY_CLOCK: &str =
@@ -35,6 +37,20 @@ pub struct SessionRequest {
     pub workload_mode: String,
     #[serde(default = "wideband")]
     pub sample_rate_hertz: u32,
+    /// `updated` waits for `session.updated`; `none` streams once no
+    /// `error` arrived within `session_ack_grace_s`.
+    #[serde(default = "ack_updated")]
+    pub session_ack: String,
+    #[serde(default = "ack_grace")]
+    pub session_ack_grace_s: f64,
+}
+
+fn ack_updated() -> String {
+    "updated".into()
+}
+
+fn ack_grace() -> f64 {
+    1.0
 }
 
 fn streaming() -> String {
@@ -122,6 +138,13 @@ impl SessionOutcome {
         if let Some(Value::String(detail)) = self.protocol_extras.get("exception") {
             self.error_detail = Some(detail.clone());
         }
+    }
+
+    pub fn has_marker(&self, name: &str) -> bool {
+        matches!(
+            self.protocol_extras.get("markers"),
+            Some(Value::Object(map)) if map.contains_key(name)
+        )
     }
 
     pub fn marker(&mut self, name: &str, value: Value) {

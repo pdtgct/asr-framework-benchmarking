@@ -44,7 +44,7 @@ from asrbench.identity import (  # noqa: E402
 from asrbench.outcome import SessionOutcome, SessionRequest  # noqa: E402
 from asrbench.reducers import _achieved_concurrency  # noqa: E402
 from asrbench.runner import CohortBarrier, run_benchmark  # noqa: E402
-from tests.realtime_fake import FakeRealtime  # noqa: E402
+from tests.realtime_fake import LATE_ERROR_S, FakeRealtime  # noqa: E402
 
 _REPO = Path(__file__).parents[1]
 _RATE = 16_000
@@ -509,14 +509,173 @@ def test_lane_engine_refuses_a_missing_binary(tmp_path: Path) -> None:
         LaneEngineAdapter.from_target(config.target)
 
 
+def test_session_ack_none_streams_without_session_updated(
+    tmp_path: Path,
+) -> None:
+    # vLLM core's /v1/realtime answers session.update only with an error;
+    # the fake's no-update model behaves that way.
+    clip = _clip(tmp_path, 0.45)
+
+    async def body(fake: FakeRealtime) -> tuple[SessionOutcome, ...]:
+        results = []
+        for ack, model in (
+            ("none", "no-update"),
+            ("updated", "no-update"),
+            ("none", "error-before-update"),
+        ):
+            client = RealtimeWebSocketAdapter.owning_session(
+                session_ack=ack, session_ack_grace_s=0.1
+            )
+            try:
+                results.append(
+                    await client.run(
+                        _request(fake.url, clip, model=model, timeout_s=0.5)
+                    )
+                )
+            finally:
+                await client.aclose()
+        return tuple(results)
+
+    assumed, waited, rejected = _serve(body)
+    assert assumed.transcript and assumed.error_detail is None
+    assert assumed.configured
+    assert "session_update_assumed_at" in assumed.protocol_extras["markers"]
+    assert waited.timed_out and not waited.transcript
+    assert not rejected.configured and rejected.protocol_errors
+
+
+def test_session_ack_options_are_checked() -> None:
+    from asrbench.adapters.session_ack import session_ack_options
+
+    assert session_ack_options({}) == ("updated", 1.0)
+    assert session_ack_options(
+        {"session_ack": "none", "session_ack_grace_s": 0.5}
+    ) == ("none", 0.5)
+    with pytest.raises(ConfigError, match="not updated or none"):
+        session_ack_options({"session_ack": "created"})
+    for bad in ({"session_ack": "created"}, {"session_ack": ["none"]}):
+        with pytest.raises(ConfigError, match="not updated or none"):
+            session_ack_options(bad)
+    for grace in (0, -1, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(ConfigError, match="finite positive number"):
+            session_ack_options({"session_ack_grace_s": grace})
+
+
+def test_the_hang_guard_budgets_the_ack_grace() -> None:
+    from asrbench.definitions import RUNNER_HANG_GRACE_S
+    from asrbench.runner import hang_guard_s
+
+    plain = hang_guard_s(0.1, 1.0, pacing=False)
+    assert plain == pytest.approx(0.3 + RUNNER_HANG_GRACE_S)
+    assert hang_guard_s(0.1, 1.0, pacing=False, handshake_s=2.0) == (
+        pytest.approx(2.2 + RUNNER_HANG_GRACE_S)
+    )
+
+
+@needs_engine
+@pytest.mark.parametrize(
+    "model", ["error-before-update", "close-before-update"]
+)
+def test_ack_none_streams_nothing_after_a_rejection_or_close(
+    tmp_path: Path, model: str
+) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(fake.url, clip, model=model, timeout_s=0.5)
+        return await _both(fake, request, "none")
+
+    left, right, left_kinds, right_kinds = _serve(body)
+    for outcome, kinds in ((left, left_kinds), (right, right_kinds)):
+        assert not outcome.configured
+        assert outcome.error_detail is not None or outcome.protocol_errors
+        assert "session_update_assumed_at" not in outcome.protocol_extras.get(
+            "markers", {}
+        )
+        assert kinds == ["session.update"]
+
+
+@needs_engine
+def test_ack_none_waits_the_grace_before_streaming(tmp_path: Path) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(fake.url, clip, model="no-update", timeout_s=0.5)
+        left, right, _, _ = await _both(fake, request, "none")
+        opened = [item.opened_at for item in fake.connections]
+        return left, right, opened
+
+    left, right, opened = _serve(body)
+    for outcome, opened_at in zip((left, right), opened, strict=True):
+        assert outcome.configured and outcome.transcript
+        # The audio clock starts at the start commit, before any pacing
+        # delay, so this measures the grace alone.
+        assert outcome.audio_clock_origin_s is not None
+        assert outcome.audio_clock_origin_s - opened_at >= _GRACE_S
+
+
+class _HeldBarrier:
+    """Releases every waiter after ``hold_s``, as a slow cohort would."""
+
+    def __init__(self, hold_s: float) -> None:
+        self._hold_s = hold_s
+
+    async def wait(self, label: str) -> dict[str, str]:
+        await asyncio.sleep(self._hold_s)
+        return {}
+
+
+@needs_engine
+def test_ack_none_does_not_stream_after_a_rejection_during_the_barrier(
+    tmp_path: Path,
+) -> None:
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> Any:
+        request = _request(
+            fake.url, clip, model="no-update-late-error", timeout_s=2.0
+        )
+        outcomes = []
+        aio = RealtimeWebSocketAdapter.owning_session(
+            session_ack="none", session_ack_grace_s=_GRACE_S
+        )
+        engine = LaneEngineAdapter(
+            str(_BINARY), session_ack="none", session_ack_grace_s=_GRACE_S
+        )
+        await engine.start()
+        try:
+            for adapter in (aio, engine):
+                # The rejection lands LATE_ERROR_S after the update; the
+                # barrier releases well after it.
+                held = _HeldBarrier(LATE_ERROR_S + 0.3)
+                outcome = await adapter.run(request, admission_barrier=held)
+                outcomes.append((outcome, list(fake.connections[-1].kinds)))
+        finally:
+            await aio.aclose()
+            await engine.aclose()
+        return outcomes
+
+    for outcome, kinds in _serve(body):
+        markers = outcome.protocol_extras.get("markers", {})
+        assert "session_update_assumed_at" in markers
+        assert "session_update_rejected_after_grace_at" in markers
+        assert not outcome.configured
+        assert outcome.protocol_errors
+        assert kinds == ["session.update"]
+
+
 # -- engine tier ----------------------------------------------------------
 
 
 async def _both(
-    fake: FakeRealtime, request: SessionRequest
+    fake: FakeRealtime, request: SessionRequest, ack: str = "updated"
 ) -> tuple[SessionOutcome, SessionOutcome, list[str], list[str]]:
-    aio = RealtimeWebSocketAdapter.owning_session()
-    engine = LaneEngineAdapter(str(_BINARY))
+    aio = RealtimeWebSocketAdapter.owning_session(
+        session_ack=ack, session_ack_grace_s=_GRACE_S
+    )
+    engine = LaneEngineAdapter(
+        str(_BINARY), session_ack=ack, session_ack_grace_s=_GRACE_S
+    )
     await engine.start()
     try:
         left = await aio.run(request)
@@ -533,7 +692,11 @@ async def _both(
     return left, right, left_kinds, right_kinds
 
 
+_GRACE_S = 0.1
+
+
 @needs_engine
+@pytest.mark.parametrize("ack", ["updated", "none"])
 @pytest.mark.parametrize(
     ("model", "seconds", "rate"),
     [
@@ -544,10 +707,13 @@ async def _both(
         ("no-update", 0.3, _RATE),
         ("never-done", 0.3, _RATE),
         ("close-mid-stream", 0.6, _RATE),
+        ("no-update-slow-done", 0.3, _RATE),
+        ("no-update-then-close", 0.6, _RATE),
+        ("no-update-late-error", 0.6, _RATE),
     ],
 )
 def test_engine_matches_aiohttp_session_by_session(
-    tmp_path: Path, model: str, seconds: float, rate: int
+    tmp_path: Path, model: str, seconds: float, rate: int, ack: str
 ) -> None:
     clip = _clip(tmp_path, seconds, rate)
 
@@ -557,11 +723,30 @@ def test_engine_matches_aiohttp_session_by_session(
             # Nothing listens on the port the fake had before it stopped.
             await fake.stop()
         request = _request(url, clip, model=model, rate=rate, timeout_s=0.5)
-        return await _both(fake, request)
+        return await _both(fake, request, ack)
 
     left, right, left_kinds, right_kinds = _serve(body)
     assert _comparable(right) == _comparable(left)
     assert right_kinds == left_kinds
+    for outcome in (left, right):
+        markers = outcome.protocol_extras.get("markers", {})
+        if model == "no-update-then-close" and ack == "none":
+            assert "session_update_assumed_at" in markers
+            assert "closed before session.updated" not in str(
+                outcome.protocol_extras.get("exception")
+            )
+        if model == "no-update-late-error" and ack == "none":
+            # The error lands after the first delta: the server took the
+            # update, so the error does not withdraw it.
+            assert outcome.interim_count > 0
+            assert [e.get("code") for e in outcome.protocol_errors] == [
+                "late_rejection"
+            ]
+            assert "session_update_rejected_after_grace_at" not in markers
+            assert outcome.configured
+        if model == "no-update-slow-done" and ack == "none":
+            assert outcome.transcript
+            assert not outcome.protocol_extras.get("timed_out")
     if left.final_latency_s is not None:
         assert right.final_latency_s is not None
         assert abs(right.final_latency_s - left.final_latency_s) < 0.05
@@ -881,3 +1066,23 @@ def _lanes_body(
         return receipt
 
     return body
+
+
+def test_the_engine_adapter_imports_only_the_standard_library() -> None:
+    import ast
+
+    root = Path(__file__).resolve().parents[1] / "src" / "asrbench" / "adapters"
+    for name in ("lane_engine.py", "session_ack.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                tops = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                tops = [str(node.module).split(".")[0]]
+            else:
+                continue
+            for top in tops:
+                assert top == "asrbench" or top in sys.stdlib_module_names, (
+                    name,
+                    top,
+                )

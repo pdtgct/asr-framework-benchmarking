@@ -50,6 +50,19 @@ is not replayed from a receipt. The receipt records the adapter as `realtime-ws`
 one set of clock definitions, so the adapter stays recorded, not hashed
 (`fingerprint.py`), and `transport_options` stay warn-only.
 
+`transport_options.session_ack` says how both clients learn that `session.update` was
+accepted. `updated` (the default) waits up to `timeout_s` for `session.updated`, which
+vLLM-Omni sends. vLLM core's `/v1/realtime` sends `session.created` on connect and answers
+`session.update` only with an `error` on rejection, so against core use `none`: the client
+streams once no `error` arrived within `session_ack_grace_s` (default 1 s), sets
+`configured`, and records the `session_update_assumed_at` marker. Admission is then
+inferred, not reported by the server. An `error` that arrives after the grace and before
+the first `transcription.delta` withdraws it: the client clears `configured`, records
+`session_update_rejected_after_grace_at` with the first such error's time, and does not
+start streaming if it has not started. An `error` after the first delta leaves
+`configured` set, as it does under `updated`.
+Both options are checked when the adapter is built, at the start of a run.
+
 `load_adapter` builds both clients, so `asrbench run` drives `realtime-ws` from the
 command line. For `aiohttp` it opens and owns a `ClientSession` and closes it in `aclose`.
 

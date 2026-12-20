@@ -11,6 +11,12 @@ of a test:
 ``no-update``           never answers session.update
 ``never-done``          never sends transcription.done
 ``close-mid-stream``    closes the socket after ``CLOSE_AFTER`` appends
+``no-update-slow-done`` as ``no-update`` (vLLM core's handshake), and the
+                        final arrives ``SLOW_DONE_S`` after the final commit
+``no-update-then-close`` as ``no-update``, then closes after ``CLOSE_AFTER``
+                        appends
+``no-update-late-error`` as ``no-update``, then an ``error`` after
+                        ``LATE_ERROR_S``, then the session runs on
 
 Every connection records the client's message types in order, the audio
 bytes it received, and when the socket closed, so a test can compare wire
@@ -28,6 +34,8 @@ from dataclasses import dataclass, field
 from aiohttp import WSMsgType, web
 
 DELTA_EVERY = 2
+SLOW_DONE_S = 0.4
+LATE_ERROR_S = 0.4
 CLOSE_AFTER = 3
 
 
@@ -89,6 +97,7 @@ class FakeRealtime:
         await socket.send_str(json.dumps({"type": "session.created"}))
         started = False
         appends = 0
+        late_error: asyncio.Task[None] | None = None
         try:
             async for message in socket:
                 if message.type is not WSMsgType.TEXT:
@@ -110,14 +119,22 @@ class FakeRealtime:
                         )
                     elif record.model == "close-before-update":
                         break
-                    elif record.model != "no-update":
+                    elif not record.model.startswith("no-update"):
                         await socket.send_str(
                             json.dumps({"type": "session.updated"})
+                        )
+                    if record.model == "no-update-late-error":
+                        # A task, so the handler keeps reading appends
+                        # and sending deltas while the error waits.
+                        late_error = asyncio.create_task(
+                            _send_late_error(socket)
                         )
                 elif kind == "input_audio_buffer.commit":
                     if not event.get("final"):
                         started = True
                     elif record.model != "never-done":
+                        if record.model.endswith("slow-done"):
+                            await asyncio.sleep(SLOW_DONE_S)
                         await socket.send_str(
                             json.dumps(
                                 {
@@ -130,9 +147,10 @@ class FakeRealtime:
                 elif kind == "input_audio_buffer.append":
                     appends += 1
                     record.audio_bytes += len(base64.b64decode(event["audio"]))
-                    if record.model == "close-mid-stream" and (
-                        appends >= CLOSE_AFTER
-                    ):
+                    if record.model in (
+                        "close-mid-stream",
+                        "no-update-then-close",
+                    ) and (appends >= CLOSE_AFTER):
                         break
                     if started and appends % DELTA_EVERY == 0:
                         await socket.send_str(
@@ -145,10 +163,23 @@ class FakeRealtime:
                         )
                         await asyncio.sleep(0)
         finally:
+            if late_error is not None:
+                late_error.cancel()
+                await asyncio.gather(late_error, return_exceptions=True)
             record.closed_at = time.monotonic()
             record.close_code = socket.close_code
             await socket.close()
         return socket
+
+
+async def _send_late_error(socket: web.WebSocketResponse) -> None:
+    await asyncio.sleep(LATE_ERROR_S)
+    if not socket.closed:
+        await socket.send_str(
+            json.dumps(
+                {"type": "error", "error": "late", "code": "late_rejection"}
+            )
+        )
 
 
 def _kind(event: dict[str, object]) -> str:

@@ -20,12 +20,18 @@ from dataclasses import asdict, fields
 from typing import Any
 
 from asrbench.adapter import SessionAdmissionBarrier, SessionProgressCallback
+from asrbench.adapters.session_ack import (
+    DEFAULT_SESSION_ACK_GRACE_S,
+    session_ack_options,
+)
 from asrbench.config import ConfigError
 from asrbench.outcome import SessionOutcome, SessionRequest
 from asrbench.spec import TargetSpec
 
-#: Protocol version this adapter speaks.
-PROTOCOL = 1
+#: Protocol version this adapter speaks. 2 adds ``session_ack`` and
+#: ``session_ack_grace_s`` to ``session``; an engine that speaks 1 would
+#: ignore them, so the hello refuses it.
+PROTOCOL = 2
 #: The clock the engine must read: the one ``time.monotonic`` reads.
 EXPECTED_CLOCK = {
     "darwin": "CLOCK_UPTIME_RAW",
@@ -56,9 +62,21 @@ class LaneEngineAdapter:
     supported_workload_options: frozenset[str] = frozenset()
     supported_sample_rates = frozenset({16_000})
 
-    def __init__(self, binary: str) -> None:
-        """Store the engine path; :meth:`start` launches it."""
+    def __init__(
+        self,
+        binary: str,
+        *,
+        session_ack: str = "updated",
+        session_ack_grace_s: float = DEFAULT_SESSION_ACK_GRACE_S,
+    ) -> None:
+        """Store the engine path; :meth:`start` launches it.
+
+        ``session_ack`` and ``session_ack_grace_s`` travel with every
+        session, as the aiohttp client applies them.
+        """
         self._binary = binary
+        self._session_ack = session_ack
+        self._session_ack_grace_s = session_ack_grace_s
         self._process: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
@@ -94,7 +112,8 @@ class LaneEngineAdapter:
                 "`cargo build --release` in rust/ and put it on PATH or "
                 "name it in transport_options.lane_engine_bin"
             )
-        return cls(found)
+        ack, grace = session_ack_options(target.transport_options)
+        return cls(found, session_ack=ack, session_ack_grace_s=grace)
 
     async def start(self) -> None:
         """Launch the engine and check its protocol and clock.
@@ -187,6 +206,8 @@ class LaneEngineAdapter:
             self._barriers[label] = admission_barrier
         payload = asdict(request)
         payload["clip_path"] = str(request.clip_path)
+        payload["session_ack"] = self._session_ack
+        payload["session_ack_grace_s"] = self._session_ack_grace_s
         # Set as soon as the session line is in the pipe's buffer, before
         # ``drain``: from then on the engine will open the session.
         written: list[bool] = []

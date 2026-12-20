@@ -236,7 +236,12 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
                     "realtime-ws with client aiohttp needs the websocket "
                     f"extra: {error}"
                 ) from error
-            return RealtimeWebSocketAdapter.owning_session()
+            from asrbench.adapters.session_ack import session_ack_options
+
+            ack, grace = session_ack_options(target.transport_options)
+            return RealtimeWebSocketAdapter.owning_session(
+                session_ack=ack, session_ack_grace_s=grace
+            )
         raise ConfigError(
             f"realtime-ws client {client!r} is not aiohttp or lane-engine"
         )
@@ -257,7 +262,13 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
     )
 
 
-def hang_guard_s(timeout_s: float, audio_s: float, *, pacing: bool) -> float:
+def hang_guard_s(
+    timeout_s: float,
+    audio_s: float,
+    *,
+    pacing: bool,
+    handshake_s: float | None = None,
+) -> float:
     """Return the runner's hang budget for one session.
 
     realtime-ws may spend ``timeout_s`` before the barrier and
@@ -269,12 +280,26 @@ def hang_guard_s(timeout_s: float, audio_s: float, *, pacing: bool) -> float:
             once for the barrier.
         audio_s: Clip duration.
         pacing: When true, real-time send time is added.
+        handshake_s: The handshake's own bound when it is not
+            ``timeout_s`` (realtime-ws ``session_ack`` ``none`` waits its
+            grace); the guard budgets the larger of the two.
 
     Returns:
         Seconds. The adapter may return a partial outcome before this.
     """
     paced = audio_s if pacing else 0.0
-    return 2 * timeout_s + timeout_s + paced + RUNNER_HANG_GRACE_S
+    handshake = max(timeout_s, handshake_s or 0.0)
+    return handshake + timeout_s + timeout_s + paced + RUNNER_HANG_GRACE_S
+
+
+def _handshake_s(target: TargetSpec) -> float | None:
+    """Return the realtime-ws handshake bound when it is not ``timeout_s``."""
+    if target.transport != "realtime-ws":
+        return None
+    from asrbench.adapters.session_ack import session_ack_options
+
+    ack, grace = session_ack_options(target.transport_options)
+    return grace if ack == "none" else None
 
 
 def lane_entries(
@@ -667,7 +692,10 @@ async def _session(
         sample_rate_hertz=sample_rate,
     )
     guard = hang_guard_s(
-        config.workload.timeout_s, audio_s, pacing=config.workload.pacing
+        config.workload.timeout_s,
+        audio_s,
+        pacing=config.workload.pacing,
+        handshake_s=_handshake_s(config.target),
     )
     # Session interval for achieved concurrency, on the clock adapters
     # stamp outcomes with.
