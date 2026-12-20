@@ -13,6 +13,10 @@ of a test:
 ``close-mid-stream``    closes the socket after ``CLOSE_AFTER`` appends
 ``no-update-slow-done`` as ``no-update`` (vLLM core's handshake), and the
                         final arrives ``SLOW_DONE_S`` after the final commit
+``no-update-then-close`` as ``no-update``, then closes after ``CLOSE_AFTER``
+                        appends
+``no-update-late-error`` as ``no-update``, then an ``error`` after
+                        ``LATE_ERROR_S``, then the session runs on
 
 Every connection records the client's message types in order, the audio
 bytes it received, and when the socket closed, so a test can compare wire
@@ -31,6 +35,7 @@ from aiohttp import WSMsgType, web
 
 DELTA_EVERY = 2
 SLOW_DONE_S = 0.4
+LATE_ERROR_S = 0.25
 CLOSE_AFTER = 3
 
 
@@ -117,6 +122,17 @@ class FakeRealtime:
                         await socket.send_str(
                             json.dumps({"type": "session.updated"})
                         )
+                    if record.model == "no-update-late-error":
+                        await asyncio.sleep(LATE_ERROR_S)
+                        await socket.send_str(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "error": "late",
+                                    "code": "late_rejection",
+                                }
+                            )
+                        )
                 elif kind == "input_audio_buffer.commit":
                     if not event.get("final"):
                         started = True
@@ -135,9 +151,10 @@ class FakeRealtime:
                 elif kind == "input_audio_buffer.append":
                     appends += 1
                     record.audio_bytes += len(base64.b64decode(event["audio"]))
-                    if record.model == "close-mid-stream" and (
-                        appends >= CLOSE_AFTER
-                    ):
+                    if record.model in (
+                        "close-mid-stream",
+                        "no-update-then-close",
+                    ) and (appends >= CLOSE_AFTER):
                         break
                     if started and appends % DELTA_EVERY == 0:
                         await socket.send_str(

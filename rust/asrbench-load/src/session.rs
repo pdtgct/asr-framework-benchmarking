@@ -347,6 +347,14 @@ async fn drive(
                     if !flags_tx.borrow().updated {
                         flags_tx.send_modify(|f| f.handshake_complete = true);
                     }
+                    if state.outcome.has_marker("session_update_assumed_at") {
+                        // An error after an assumed update withdraws it.
+                        state.outcome.configured = false;
+                        state.outcome.marker(
+                            "session_update_rejected_after_grace_at",
+                            Value::String(utc_timestamp()),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -400,7 +408,14 @@ async fn drive(
         .is_err()
     {
         let mut state = shared.lock().unwrap();
-        if ack_none {
+        // Recheck under the lock: an error or a close that the reader
+        // recorded after the timeout fired is a rejection, not silence.
+        let silent = !flags.borrow().handshake_complete
+            && state.outcome.protocol_errors.is_empty()
+            && !state.outcome.protocol_extras.contains_key("exception");
+        if ack_none && !silent {
+            // The failure path below returns without streaming.
+        } else if ack_none {
             // No rejection within the grace: the server took the update.
             // Admission is inferred, not reported.
             state.outcome.configured = true;

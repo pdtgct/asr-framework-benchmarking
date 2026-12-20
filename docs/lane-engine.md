@@ -56,7 +56,9 @@ vLLM-Omni sends. vLLM core's `/v1/realtime` sends `session.created` on connect a
 `session.update` only with an `error` on rejection, so against core use `none`: the client
 streams once no `error` arrived within `session_ack_grace_s` (default 1 s), sets
 `configured`, and records the `session_update_assumed_at` marker. Admission is then
-inferred, not reported by the server.
+inferred, not reported by the server. An `error` that arrives after the grace withdraws
+it: the client clears `configured` and records `session_update_rejected_after_grace_at`.
+Both options are checked when the adapter is built, at the start of a run.
 
 `load_adapter` builds both clients, so `asrbench run` drives `realtime-ws` from the
 command line. For `aiohttp` it opens and owns a `ClientSession` and closes it in `aclose`.

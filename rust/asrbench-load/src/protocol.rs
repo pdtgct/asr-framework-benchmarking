@@ -138,6 +138,13 @@ impl SessionOutcome {
         }
     }
 
+    pub fn has_marker(&self, name: &str) -> bool {
+        matches!(
+            self.protocol_extras.get("markers"),
+            Some(Value::Object(map)) if map.contains_key(name)
+        )
+    }
+
     pub fn marker(&mut self, name: &str, value: Value) {
         let markers = self
             .protocol_extras

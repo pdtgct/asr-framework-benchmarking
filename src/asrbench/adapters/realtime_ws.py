@@ -272,6 +272,14 @@ class RealtimeWebSocketAdapter:
                                 )
                                 if not updated.is_set():
                                     handshake_complete.set()
+                                markers = extras.get("markers", {})
+                                if "session_update_assumed_at" in markers:
+                                    # An error after an assumed update
+                                    # withdraws it.
+                                    outcome.configured = False
+                                    markers[
+                                        "session_update_rejected_after_grace_at"
+                                    ] = utc_timestamp()
                     finally:
                         if (
                             not updated.is_set()
@@ -379,7 +387,11 @@ class RealtimeWebSocketAdapter:
                         else request.timeout_s,
                     )
                 except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
-                    if ack_none:
+                    if ack_none and handshake_complete.is_set():
+                        # The reader saw an error or a close in the same
+                        # loop turn: a rejection, not silence.
+                        pass
+                    elif ack_none:
                         # No rejection within the grace: the server took
                         # the update. Admission is inferred, not reported.
                         outcome.configured = True

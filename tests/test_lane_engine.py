@@ -656,6 +656,8 @@ _GRACE_S = 0.1
         ("never-done", 0.3, _RATE),
         ("close-mid-stream", 0.6, _RATE),
         ("no-update-slow-done", 0.3, _RATE),
+        ("no-update-then-close", 0.6, _RATE),
+        ("no-update-late-error", 0.6, _RATE),
     ],
 )
 def test_engine_matches_aiohttp_session_by_session(
@@ -674,6 +676,16 @@ def test_engine_matches_aiohttp_session_by_session(
     left, right, left_kinds, right_kinds = _serve(body)
     assert _comparable(right) == _comparable(left)
     assert right_kinds == left_kinds
+    for outcome in (left, right):
+        markers = outcome.protocol_extras.get("markers", {})
+        if model == "no-update-then-close" and ack == "none":
+            assert "session_update_assumed_at" in markers
+            assert "closed before session.updated" not in str(
+                outcome.protocol_extras.get("exception")
+            )
+        if model == "no-update-late-error" and ack == "none":
+            assert "session_update_rejected_after_grace_at" in markers
+            assert not outcome.configured
     if left.final_latency_s is not None:
         assert right.final_latency_s is not None
         assert abs(right.final_latency_s - left.final_latency_s) < 0.05
@@ -993,3 +1005,23 @@ def _lanes_body(
         return receipt
 
     return body
+
+
+def test_the_engine_adapter_imports_only_the_standard_library() -> None:
+    import ast
+
+    root = Path(__file__).resolve().parents[1] / "src" / "asrbench" / "adapters"
+    for name in ("lane_engine.py", "session_ack.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                tops = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                tops = [str(node.module).split(".")[0]]
+            else:
+                continue
+            for top in tops:
+                assert top == "asrbench" or top in sys.stdlib_module_names, (
+                    name,
+                    top,
+                )
