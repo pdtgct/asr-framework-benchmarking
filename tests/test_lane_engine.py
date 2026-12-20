@@ -11,7 +11,6 @@ against one scripted server and compare outcomes session by session.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import shutil
 import signal
@@ -202,12 +201,14 @@ class _StalledPipe:
 
     def __init__(self) -> None:
         self.lines: list[str] = []
+        self.closed = asyncio.Event()
 
     def write(self, data: bytes) -> None:
         self.lines.append(data.decode())
 
     async def drain(self) -> None:
-        await asyncio.Event().wait()
+        # A killed process's pipe stops blocking its writers.
+        await self.closed.wait()
 
 
 class _StandIn:
@@ -219,6 +220,7 @@ class _StandIn:
 
     def kill(self) -> None:
         self.returncode = -9
+        self.stdin.closed.set()
 
     async def wait(self) -> int:
         return self.returncode or 0
@@ -263,9 +265,9 @@ def test_an_undeliverable_cancel_ends_the_engine(
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        second.cancel()
-        with contextlib.suppress(BaseException):
-            await second
+        # The kill fails the second session without any further help.
+        with pytest.raises(LaneEngineError, match="did not accept a cancel"):
+            await asyncio.wait_for(second, timeout=1.0)
         return engine, process
 
     engine, process = asyncio.run(main())

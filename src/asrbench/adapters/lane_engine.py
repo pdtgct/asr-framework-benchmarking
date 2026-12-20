@@ -213,10 +213,12 @@ class LaneEngineAdapter:
                         self._cancel_and_wait(label, future, cancel_sent),
                         timeout=CANCEL_ACK_TIMEOUT_S,
                     )
-                if not cancel_sent:
+                if not cancel_sent and not future.done():
                     # The pipe stayed full: the session would run on with
                     # no way to stop it while the lane is reused. End the
-                    # engine, which fails every session it holds.
+                    # engine, which fails every session it holds. This
+                    # session's future is abandoned, so cancel it first.
+                    future.cancel()
                     self._fail_all("lane engine did not accept a cancel")
                     await self._kill()
             raise

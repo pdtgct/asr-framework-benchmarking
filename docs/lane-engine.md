@@ -110,9 +110,11 @@ Dispatch rules:
 - **Close frame.** The engine bounds the Close frame by 1 s. Sending it fails when the
   socket's send buffer is full; a plain close would then queue the FIN behind the buffered
   audio, and the server could read this stream after the lane's next session opened.
-  The engine therefore sets a zero linger on the socket before dropping it, so the server
-  receives a reset at once, and the outcome's `protocol_extras` carries
-  `close_frame_error`. The outcome is not withheld.
+  The engine therefore sets a zero linger on the socket before dropping it, so the drop
+  sends a reset instead of a FIN; the server sees it without first reading the buffered
+  audio, though the engine cannot know when it arrives. The outcome's `protocol_extras`
+  carries `close_frame_error`, which also records a failed linger reset. The outcome is
+  not withheld.
 - **Python exit.** End of file on the engine's standard input is `shutdown`: the engine
   cancels every open session, so no load continues against the server.
 - **Close.** `aclose` writes `shutdown` within `SHUTDOWN_WRITE_TIMEOUT_S` (2 s), waits up

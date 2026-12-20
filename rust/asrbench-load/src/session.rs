@@ -198,10 +198,15 @@ pub async fn run(
         // plain close would queue the FIN behind the buffered audio, so the
         // server could still be reading this stream after the lane's next
         // session opens. A zero linger makes the drop below send a reset,
-        // which ends the connection at once.
-        if let Some(detail) = failure {
-            if let Some(fd) = fd {
-                reset_on_close(fd);
+        // which the server sees without first reading the buffered audio.
+        if let Some(mut detail) = failure {
+            match fd {
+                Some(fd) => {
+                    if let Err(error) = reset_on_close(fd) {
+                        detail.push_str(&format!("; linger reset failed: {error}"));
+                    }
+                }
+                None => detail.push_str("; no TCP descriptor for a linger reset"),
             }
             shared
                 .lock()
@@ -266,6 +271,8 @@ async fn drive(
         .map_err(|e| format!("WebSocketError: {e}"))?;
     let fd = match ws.get_ref() {
         MaybeTlsStream::Plain(tcp) => Some(tcp.as_raw_fd()),
+        // A TLS stream (wss://, not yet enabled) must expose its inner
+        // TcpStream's descriptor here, or the linger reset is skipped.
         _ => None,
     };
     let (sink, mut stream) = ws.split();
@@ -495,21 +502,26 @@ async fn send(socket: &SharedSocket, payload: &Value) -> Result<(), String> {
 
 /// Set a zero linger on `fd`, so that closing it sends a reset instead of
 /// queueing a FIN behind unsent data. The caller still owns `fd`.
-fn reset_on_close(fd: RawFd) {
+fn reset_on_close(fd: RawFd) -> std::io::Result<()> {
     let linger = libc::linger {
         l_onoff: 1,
         l_linger: 0,
     };
     // SAFETY: `fd` is an open socket owned by a live half of this session's
     // stream, and `linger` outlives the call.
-    unsafe {
+    let status = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_LINGER,
             (&linger as *const libc::linger).cast(),
             std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        );
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
