@@ -37,7 +37,9 @@ from typing import Any
 from asrbench.wer import edit_counts, normalize
 
 #: Version of the measures this module computes.
-GRID_MEASURE_VERSION = "1"
+GRID_MEASURE_VERSION = "2"
+#: The text map's version; a measure refuses a map of another version.
+TEXT_MAP_VERSION = "2"
 FINAL_LATENCY_DEFINITION = (
     "Seconds from when the end signal was due (end_signal_delay_ms after "
     "the last chunk was due) to the last transcript event: "
@@ -83,13 +85,15 @@ TEXT_MAP_DEFINITION = (
 )
 TEXT_CHECK_DEFINITION = (
     "A pass off the grid schedule against the text map, on either "
-    "transport. Every completed session counts; failed sessions are "
-    "counted apart. An entry's due time is its chunk's scheduled send "
-    "time. An entry matches when an event's normalized text begins with "
-    "it, and is chunk-late when the first matching event came chunk_ms or "
-    "more after it was due; an entry no event matches differs. Shares are "
-    "of matched entries (chunk_late_share) and of all entries "
-    "(differing_share)."
+    "transport. Only each clip's first play counts (trials in order, then "
+    "by session start); a failed first play is counted apart and its "
+    "entries are left out of the shares. An entry's due time is its "
+    "chunk's scheduled send time. An entry matches when an event's "
+    "normalized text begins with it, and is chunk-late when the first "
+    "matching event came chunk_ms or more after it was due; an entry no "
+    "event matches differs. Shares are of matched entries "
+    "(chunk_late_share) and of all entries (differing_share), each "
+    "flagged above its limit."
 )
 FIRST_PASS_DEFINITION = (
     "Pooled word error rate, under the receipt's normalization policy, "
@@ -108,6 +112,11 @@ LATENESS_P99_LIMIT_S = 0.005
 OFFERED_LOAD_MIN = 0.98
 #: The largest lane count a text map may come from.
 MAP_MAX_LANES = 32
+#: Above this share of WebSocket entries differing from the map, the cause
+#: must be found before the comparison's plan is frozen.
+DIFFERING_SHARE_LIMIT = 0.01
+#: Above this share of matched entries a whole chunk late, likewise.
+CHUNK_LATE_SHARE_LIMIT = 0.005
 
 
 class GridError(ValueError):
@@ -664,6 +673,11 @@ def _check_binding(
     Every bound field must be equal, an unrecorded one included: a map
     from a declared build does not serve a receipt that declares none.
     """
+    if text_map.get("map_version") != TEXT_MAP_VERSION:
+        raise GridError(
+            f"the text map is version {text_map.get('map_version')}, not "
+            f"{TEXT_MAP_VERSION}: rebuild it from its map pass"
+        )
     if text_map.get("manifest_digest") != _manifest_digest(receipt):
         raise GridError("the text map comes from another manifest")
     have = _binding(receipt)
@@ -699,6 +713,7 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
     _require_binding(_binding(receipt), "receipt")
     clips: dict[str, list[list[Any]]] = {}
     finals: dict[str, str] = {}
+    dropped = {"after_last_audio": 0, "after_end_signal_sent": 0}
     for trial in receipt["trials"]:
         for outcome in trial["outcomes"]:
             name = outcome["clip_name"]
@@ -732,14 +747,12 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
                     normalized
                 )
                 # Text after the end signal completes no chunk.
-                after_end = index >= chunks or (
-                    end_sent is not None and at > end_sent
-                )
-                if (
-                    len(normalized) > len(previous)
-                    and not regrown
-                    and not after_end
-                ):
+                grows = len(normalized) > len(previous) and not regrown
+                if grows and index >= chunks:
+                    dropped["after_last_audio"] += 1
+                elif grows and end_sent is not None and at > end_sent:
+                    dropped["after_end_signal_sent"] += 1
+                elif grows:
                     entries.append([index, normalized])
                 previous = normalized
                 index += 1
@@ -752,6 +765,9 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
             finals[name] = outcome["transcript"]
     return {
         "definition": TEXT_MAP_DEFINITION,
+        "map_version": TEXT_MAP_VERSION,
+        # Growth left out because it came after the end signal, by rule.
+        "dropped": dropped,
         "source_run_id": receipt.get("run_id"),
         "manifest_digest": _manifest_digest(receipt),
         "binding": _binding(receipt),
@@ -769,8 +785,10 @@ def text_check(
     quantile.
 
     Raises:
-        GridError: The receipt is on the grid schedule, the map comes
-            from another manifest or build, or a clip is not in the map.
+        GridError: The receipt is on the grid schedule, the map is of
+            another version or comes from another manifest or build, a
+            clip is not in the map, or a completed first play records no
+            text events or no scheduled time for a mapped chunk.
     """
     _check_binding(text_map, receipt)
     workload = receipt["resolved_config"]["workload"]
@@ -778,56 +796,58 @@ def text_check(
         raise GridError("a text check reads a pass off the grid schedule")
     tick = float(workload["chunk_ms"]) / 1000.0
     clips: Mapping[str, Any] = text_map["clips"]
-    sessions = failed = entries = matched = chunk_late = differing = 0
-    differing_clips: set[str] = set()
-    late_clips: set[str] = set()
+    plays = failed = entries = matched = chunk_late = differing = 0
+    first_plays: dict[str, Mapping[str, Any]] = {}
     for trial in receipt["trials"]:
-        for outcome in trial["outcomes"]:
+        for outcome in sorted(
+            trial["outcomes"],
+            key=lambda o: float(o.get("runner_started_s") or 0),
+        ):
             name = outcome["clip_name"]
             if name not in clips:
                 raise GridError(f"clip {name} is not in the text map")
-            sessions += 1
-            if _failed(outcome):
-                failed += 1
-                continue
-            scheduled = outcome.get("chunk_scheduled_times_s") or []
-            events = list(
-                zip(
-                    outcome.get("text_event_times_s") or [],
-                    (
-                        normalize_text(t)
-                        for t in outcome.get("text_event_texts") or []
-                    ),
-                    strict=True,
-                )
+            plays += 1
+            first_plays.setdefault(name, outcome)
+    differing_clips: set[str] = set()
+    late_clips: set[str] = set()
+    for name, outcome in first_plays.items():
+        if _failed(outcome):
+            failed += 1
+            continue
+        texts = outcome.get("text_event_texts")
+        if texts is None:
+            raise GridError(f"{outcome['label']} records no text events")
+        events = list(
+            zip(
+                outcome.get("text_event_times_s") or [],
+                (normalize_text(t) for t in texts),
+                strict=True,
             )
-            for chunk, text in clips[name]:
-                entries += 1
-                wanted = normalize_text(text)
-                matching = [
-                    at for at, have in events if have.startswith(wanted)
-                ]
-                if not matching:
-                    differing += 1
-                    differing_clips.add(name)
-                    continue
-                matched += 1
-                if not scheduled:
-                    continue
-                due = float(scheduled[min(int(chunk), len(scheduled) - 1)])
-                if matching[0] - due >= tick:
-                    chunk_late += 1
-                    late_clips.add(name)
+        )
+        scheduled = outcome.get("chunk_scheduled_times_s") or []
+        for chunk, text in clips[name]:
+            if int(chunk) >= len(scheduled):
+                raise GridError(
+                    f"{outcome['label']} has no scheduled time for chunk "
+                    f"{chunk}"
+                )
+            entries += 1
+            wanted = normalize_text(text)
+            matching = [at for at, have in events if have.startswith(wanted)]
+            if not matching:
+                differing += 1
+                differing_clips.add(name)
+                continue
+            matched += 1
+            if matching[0] - float(scheduled[int(chunk)]) >= tick:
+                chunk_late += 1
+                late_clips.add(name)
     return {
         "definition": TEXT_CHECK_DEFINITION,
-        "sessions": sessions,
-        "failed_sessions": failed,
-        "entries": entries,
-        "matched": matched,
-        "chunk_late": chunk_late,
-        "chunk_late_share": chunk_late / matched if matched else None,
-        "differing": differing,
-        "differing_share": differing / entries if entries else None,
+        "plays": plays,
+        "clips": len(first_plays),
+        "failed_first_plays": failed,
+        **_shares(entries, matched, differing, chunk_late),
         "differing_clips": sorted(differing_clips),
         "chunk_late_clips": sorted(late_clips),
     }
@@ -914,6 +934,48 @@ def servers_needed(
     return None
 
 
+def _shares(
+    entries: int, matched: int, differing: int, chunk_late: int
+) -> dict[str, Any]:
+    """Differing and chunk-late shares, with the measure's flags."""
+    differing_share = differing / entries if entries else None
+    late_share = chunk_late / matched if matched else None
+    investigate = []
+    if differing_share is not None and differing_share > DIFFERING_SHARE_LIMIT:
+        investigate.append("differing")
+    if late_share is not None and late_share > CHUNK_LATE_SHARE_LIMIT:
+        investigate.append("chunk_late")
+    return {
+        "entries": entries,
+        "matched": matched,
+        "differing": differing,
+        "chunk_late": chunk_late,
+        "differing_share": differing_share,
+        "chunk_late_share": late_share,
+        "differing_share_limit": DIFFERING_SHARE_LIMIT,
+        "chunk_late_share_limit": CHUNK_LATE_SHARE_LIMIT,
+        # A cause to find before the comparison's plan is frozen.
+        "investigate": investigate,
+    }
+
+
+def _text_shares(windows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Pool the windows' text counts; unavailable without a map."""
+    keys = ("text_entries", "text_matched", "text_differing", "text_chunk_late")
+    if not windows or any(w.get(k) is None for w in windows for k in keys):
+        return {"available": False}
+    total = {k: sum(int(w[k]) for w in windows) for k in keys}
+    return {
+        "available": True,
+        **_shares(
+            total["text_entries"],
+            total["text_matched"],
+            total["text_differing"],
+            total["text_chunk_late"],
+        ),
+    }
+
+
 def repeatability(
     servers: Sequence[Sequence[Mapping[str, Any]]],
 ) -> dict[str, Any]:
@@ -942,6 +1004,9 @@ def repeatability(
         if window["health"]["void"] or window["health"].get("fail")
     ]
     report["invalid_windows"] = invalid
+    report["text"] = _text_shares(
+        [window for server in servers for window in server]
+    )
     for _, key, r, target in FIGURES:
         raw = [[w.get(key) for w in server] for server in servers]
         if any(v is None for server in raw for v in server):

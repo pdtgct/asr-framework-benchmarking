@@ -75,7 +75,9 @@ The map gives, for each clip, the normalized cumulative text after each chunk th
 longer than the response before; a change of case or punctuation, a retraction, or growth
 back into the last entry's text adds no entry. Text that arrives after the end signal was
 sent, or in a response after the last audio message, completes no chunk and gives no entry;
-the final latency measures it. A map pass and every measured receipt must
+the final latency measures it; the map's `dropped` counts the growth left out by each rule.
+The map records `map_version` (2), and a measure refuses a map of another version: rebuild an
+older map from its map pass. A map pass and every measured receipt must
 declare the checkpoint and the plugin build (`--engine-version`); a receipt that declares
 none binds nothing and is refused. It
 comes only from Riva, where response *i* answers audio message *i*, from one pass of the
@@ -105,10 +107,13 @@ asrbench run --preset presets/websocket-text-check.json --endpoint-url ws://HOST
 asrbench text-check ws-32.json --map text-map.json --out ws-32.text-check.json
 ```
 
-`text-check` counts sessions, failed sessions, entries, matched entries, entries that no
-event matches (`differing`, with `differing_share` of all entries) and matched entries whose
-first match came a whole chunk or more after the chunk's scheduled send time (`chunk_late`,
-with `chunk_late_share` of matched entries), the clips of each, and `first_pass`.
+`text-check` reads each clip's first play only (a failed first play is counted apart). It
+counts entries, matched entries, entries that no event matches (`differing`, with
+`differing_share` of all entries) and matched entries whose first match came a whole chunk
+or more after the chunk's scheduled send time (`chunk_late`, with `chunk_late_share` of
+matched entries), the clips of each, and `first_pass`. `investigate` names each share above
+its limit (1 % differing, 0.5 % chunk-late). It refuses a first play that records no text
+events or no scheduled time for a mapped chunk.
 
 ## Measure
 
@@ -153,7 +158,9 @@ normalized transcript than its first.
 with different comparison keys. A server's value is the mean of its two windows'
 quantiles. It reports each figure's window differences, their median as a fraction of the
 route's mean, the standard deviation *s* between servers, and the servers per route that
-the comparison needs (`asrbench.grid.servers_needed`). `repeatable` and `n` stay null
+the comparison needs (`asrbench.grid.servers_needed`). Its `text` pools the windows' text
+counts into `differing_share` and `chunk_late_share`, with `investigate` naming each share
+above its limit; it is unavailable without the map. `repeatable` and `n` stay null
 while a figure is missing (no map yet) or infinite, or a window is void or failed. `asrbench.grid.pass_rule` applies the
 comparison's rule to two routes' server values. It takes bare values: the caller checks
 window health first, and applies the rule a second time with Riva's `text_p99_strict_s` to
