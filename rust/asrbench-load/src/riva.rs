@@ -146,6 +146,10 @@ pub async fn run(
             chunk_ms: request.chunk_ms,
             latency_clock: NATIVE_LATENCY_CLOCK.into(),
             response_latency_clock: RESPONSE_LATENCY_CLOCK.into(),
+            // Recorded from the start: an empty list is a session with no
+            // text, which a missing list (an older client) is not.
+            text_event_times_s: Some(Vec::new()),
+            text_event_texts: Some(Vec::new()),
             final_latency_clock: FINALIZATION_CLOCK.into(),
             interim_texts: Some(Vec::new()),
             ..Default::default()

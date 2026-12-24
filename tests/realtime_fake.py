@@ -17,6 +17,8 @@ of a test:
                         appends
 ``no-update-late-error`` as ``no-update``, then an ``error`` after
                         ``LATE_ERROR_S``, then the session runs on
+``silent``              as ``ok`` with no delta and an empty
+                        transcription.done (a clip with no speech)
 
 Every connection records the client's message types in order, the audio
 bytes it received, and when the socket closed, so a test can compare wire
@@ -143,7 +145,9 @@ class FakeRealtime:
                             json.dumps(
                                 {
                                     "type": "transcription.done",
-                                    "text": f"heard {record.audio_bytes}",
+                                    "text": ""
+                                    if record.model == "silent"
+                                    else f"heard {record.audio_bytes}",
                                     "usage": {"bytes": record.audio_bytes},
                                 }
                             )
@@ -156,7 +160,11 @@ class FakeRealtime:
                         "no-update-then-close",
                     ) and (appends >= CLOSE_AFTER):
                         break
-                    if started and appends % DELTA_EVERY == 0:
+                    if (
+                        started
+                        and appends % DELTA_EVERY == 0
+                        and record.model != "silent"
+                    ):
                         await socket.send_str(
                             json.dumps(
                                 {

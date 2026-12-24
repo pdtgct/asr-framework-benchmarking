@@ -1120,3 +1120,25 @@ def test_both_clients_send_the_language_in_session_update(
     if language is not None:
         want["language"] = language
     assert sent == [[want], [want]]
+
+
+@needs_engine
+def test_engine_records_an_empty_text_trace_for_a_silent_clip(
+    tmp_path: Path,
+) -> None:
+    # A clip with no speech completes with an empty transcript and no text
+    # event; the engine records empty lists, not missing ones.
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> SessionOutcome:
+        engine = LaneEngineAdapter(str(_BINARY))
+        await engine.start()
+        try:
+            return await engine.run(_request(fake.url, clip, model="silent"))
+        finally:
+            await engine.aclose()
+
+    outcome = _serve(body)
+    assert outcome.transcript == ""
+    assert outcome.text_event_texts == []
+    assert outcome.text_event_times_s == []

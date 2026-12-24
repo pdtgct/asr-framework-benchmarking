@@ -815,14 +815,11 @@ def text_check(
             failed += 1
             continue
         texts = outcome.get("text_event_texts")
-        if texts is None:
+        times = outcome.get("text_event_times_s")
+        if texts is None or times is None or len(texts) != len(times):
             raise GridError(f"{outcome['label']} records no text events")
         events = list(
-            zip(
-                outcome.get("text_event_times_s") or [],
-                (normalize_text(t) for t in texts),
-                strict=True,
-            )
+            zip(times, (normalize_text(t) for t in texts), strict=True)
         )
         scheduled = outcome.get("chunk_scheduled_times_s") or []
         for chunk, text in clips[name]:
@@ -1004,8 +1001,15 @@ def repeatability(
         if window["health"]["void"] or window["health"].get("fail")
     ]
     report["invalid_windows"] = invalid
+    # Only valid windows: a void or failed one counts failed entries,
+    # which are neither matched nor differing.
     report["text"] = _text_shares(
-        [window for server in servers for window in server]
+        [
+            window
+            for server in servers
+            for window in server
+            if not window["health"]["void"] and not window["health"].get("fail")
+        ]
     )
     for _, key, r, target in FIGURES:
         raw = [[w.get(key) for w in server] for server in servers]

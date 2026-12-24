@@ -761,6 +761,13 @@ def test_text_check_reads_each_clips_first_play() -> None:
     del silent["trials"][0]["outcomes"][0]["text_event_texts"]
     with pytest.raises(grid.GridError, match="no text events"):
         grid.text_check(silent, text_map)
+    # A first play that recorded an empty trace (no speech heard) is a
+    # session with no text: its entries differ.
+    empty = json.loads(json.dumps(receipt))
+    empty["trials"][0]["outcomes"][0].update(
+        {"transcript": "", "text_event_texts": [], "text_event_times_s": []}
+    )
+    assert grid.text_check(empty, text_map)["differing"] == 3
     unscheduled = json.loads(json.dumps(receipt))
     unscheduled["trials"][0]["outcomes"][0]["chunk_scheduled_times_s"] = [1.0]
     with pytest.raises(grid.GridError, match="no scheduled time"):
