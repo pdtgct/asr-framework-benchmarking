@@ -1,0 +1,56 @@
+{
+  "workload": {
+    "manifest": {
+      "path": "corpus/librispeech-test-clean-first600/manifest.json"
+    },
+    "mode": "streaming",
+    "pacing": true,
+    "chunk_ms": 160,
+    "cadence_ms": null,
+    "lookahead_frames": null,
+    "lookahead_ms_label": null,
+    "lanes": 32,
+    "warmup": 0,
+    "trials": 1,
+    "timeout_s": 30,
+    "seed": 0,
+    "language": "en",
+    "punctuation": false,
+    "diarization": false,
+    "interim_results": true,
+    "end_signal_delay_ms": 160,
+    "restart_gap_ticks": null,
+    "phase_seed": null,
+    "ramp_s": null,
+    "window_s": null,
+    "tail_s": null,
+    "population": [
+      {
+        "lanes": 32,
+        "cadence_ms": null,
+        "lookahead_frames": null,
+        "lookahead_ms_label": null
+      }
+    ],
+    "iterations": 19
+  },
+  "target": {
+    "endpoint_url": "ws://127.0.0.1:8000/v1/realtime",
+    "transport": "realtime-ws",
+    "model": "nemotron-asr",
+    "engine_name": "vllm",
+    "checkpoint_id": "nvidia/nemotron-speech-streaming-en-0.6b",
+    "checkpoint_source": "unverified",
+    "transport_options": {
+      "client": "lane-engine",
+      "session_ack": "none",
+      "session_ack_grace_s": 0.05
+    }
+  },
+  "run": {
+    "pass_policy": {
+      "sustainability_policy": "completion_fraction",
+      "normalization_policy": "corpus_reference"
+    }
+  }
+}

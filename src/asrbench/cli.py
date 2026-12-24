@@ -143,6 +143,16 @@ def main(argv: list[str] | None = None) -> int:
     map_parser.add_argument("receipt", type=Path)
     map_parser.add_argument("--out", type=Path, required=True)
 
+    check_parser = sub.add_parser(
+        "text-check",
+        help="differing and chunk-late text of a pass off the grid",
+    )
+    check_parser.add_argument("receipt", type=Path)
+    check_parser.add_argument(
+        "--map", type=Path, dest="text_map", required=True
+    )
+    check_parser.add_argument("--out", type=Path, required=True)
+
     repeat_parser = sub.add_parser(
         "repeatability",
         help="spread of one configuration's servers (one receipt each)",
@@ -188,7 +198,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _nvidia_table(args)
     if args.command == "corpus":
         return _corpus(args)
-    if args.command in ("grid-measure", "text-map", "repeatability"):
+    if args.command in (
+        "grid-measure",
+        "text-map",
+        "text-check",
+        "repeatability",
+    ):
         return _grid_command(args)
     raise ConfigError(f"unknown command {args.command}")
 
@@ -599,6 +614,16 @@ def _grid_command(args: argparse.Namespace) -> int:
     try:
         if args.command == "text-map":
             _write_json(args.out, grid.text_map(load(args.receipt)))
+            return 0
+        if args.command == "text-check":
+            receipt = load(args.receipt)
+            checked = grid.text_check(receipt, load(args.text_map))
+            checked["first_pass"] = (
+                grid.first_pass_accuracy(receipt)
+                if receipt["dataset"].get("manifest")
+                else None
+            )
+            _write_json(args.out, checked)
             return 0
         text_map = load(args.text_map) if args.text_map else None
         receipts = [load(path) for path in args.receipts]

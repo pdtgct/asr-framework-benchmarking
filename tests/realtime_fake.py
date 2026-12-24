@@ -17,6 +17,8 @@ of a test:
                         appends
 ``no-update-late-error`` as ``no-update``, then an ``error`` after
                         ``LATE_ERROR_S``, then the session runs on
+``silent``              as ``ok`` with no delta and an empty
+                        transcription.done (a clip with no speech)
 
 Every connection records the client's message types in order, the audio
 bytes it received, and when the socket closed, so a test can compare wire
@@ -30,6 +32,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from aiohttp import WSMsgType, web
 
@@ -44,6 +47,8 @@ class Connection:
     """What one client socket did."""
 
     model: str = ""
+    #: Each ``session.update`` exactly as the client sent it.
+    updates: list[dict[str, Any]] = field(default_factory=list)
     kinds: list[str] = field(default_factory=list)
     audio_bytes: int = 0
     opened_at: float = 0.0
@@ -106,6 +111,7 @@ class FakeRealtime:
                 kind = event.get("type")
                 record.kinds.append(_kind(event))
                 if kind == "session.update":
+                    record.updates.append(event)
                     record.model = str(event.get("model"))
                     if record.model == "error-before-update":
                         await socket.send_str(
@@ -139,7 +145,9 @@ class FakeRealtime:
                             json.dumps(
                                 {
                                     "type": "transcription.done",
-                                    "text": f"heard {record.audio_bytes}",
+                                    "text": ""
+                                    if record.model == "silent"
+                                    else f"heard {record.audio_bytes}",
                                     "usage": {"bytes": record.audio_bytes},
                                 }
                             )
@@ -152,7 +160,11 @@ class FakeRealtime:
                         "no-update-then-close",
                     ) and (appends >= CLOSE_AFTER):
                         break
-                    if started and appends % DELTA_EVERY == 0:
+                    if (
+                        started
+                        and appends % DELTA_EVERY == 0
+                        and record.model != "silent"
+                    ):
                         await socket.send_str(
                             json.dumps(
                                 {

@@ -73,7 +73,11 @@ and every session's trace.
 
 The map gives, for each clip, the normalized cumulative text after each chunk that made it
 longer than the response before; a change of case or punctuation, a retraction, or growth
-back into the last entry's text adds no entry. A map pass and every measured receipt must
+back into the last entry's text adds no entry. Text that arrives after the end signal was
+sent, or in a response after the last audio message, completes no chunk and gives no entry;
+the final latency measures it; the map's `dropped` counts the growth left out by each rule.
+The map records `map_version` (2), and a measure refuses a map of another version: rebuild an
+older map from its map pass. A map pass and every measured receipt must
 declare the checkpoint and the plugin build (`--engine-version`); a receipt that declares
 none binds nothing and is refused. It
 comes only from Riva, where response *i* answers audio message *i*, from one pass of the
@@ -90,6 +94,26 @@ routes. It records the manifest digest, checkpoint, `chunk_ms`, precision and th
 engine version, and `grid-measure` refuses a receipt that differs in any of them, an
 undeclared one included. Pass the same `--engine-version` (the plugin build) to the map
 pass and to every run on both routes.
+
+Both WebSocket clients send the workload's `language` in `session.update`; without it the
+server detects the language itself. The WebSocket preset says `en` and the Riva presets
+`en-US`.
+
+To see whether the WebSocket route's text differs from the map without load, play the 600
+clips once at 32 sessions on WebSocket and compare it with the map:
+
+```
+asrbench run --preset presets/websocket-text-check.json --endpoint-url ws://HOST:8000/v1/realtime --out ws-32.json
+asrbench text-check ws-32.json --map text-map.json --out ws-32.text-check.json
+```
+
+`text-check` reads each clip's first play only (a failed first play is counted apart). It
+counts entries, matched entries, entries that no event matches (`differing`, with
+`differing_share` of all entries) and matched entries whose first match came a whole chunk
+or more after the chunk's scheduled send time (`chunk_late`, with `chunk_late_share` of
+matched entries), the clips of each, and `first_pass`. `investigate` names each share above
+its limit (1 % differing, 0.5 % chunk-late). It refuses a first play that records no text
+events or no scheduled time for a mapped chunk.
 
 ## Measure
 
@@ -121,9 +145,11 @@ differing entry runs from the response to its chunk to the first response whose 
 of the latest text event at or before it) is at least as long as the entry's, else to the
 last response, and a chunk without a response counts as slowest; on WebSocket it counts
 as faster than all others. Each window reports
-`text_differing` and `text_differing_sessions`, and `text_p99_strict_s`, the p99 with every
+`text_differing` and `text_differing_sessions`, `text_matched` and `text_chunk_late`
+(matched a whole tick or more after the chunk was due), and `text_p99_strict_s`, the p99 with every
 differing entry counted as slowest. If more than 1 % of the WebSocket entries differ in the
-repeatability check, find the cause before the comparison's plan is frozen. Per receipt it also gives
+repeatability check, or more than 0.5 % of the matched WebSocket entries come a chunk
+late, find the cause before the comparison's plan is frozen. Per receipt it also gives
 `first_pass`: the pooled word error rate over each manifest row's first play, rows whose
 first play had no transcript, and how many later plays of a row gave a different
 normalized transcript than its first.
@@ -132,7 +158,9 @@ normalized transcript than its first.
 with different comparison keys. A server's value is the mean of its two windows'
 quantiles. It reports each figure's window differences, their median as a fraction of the
 route's mean, the standard deviation *s* between servers, and the servers per route that
-the comparison needs (`asrbench.grid.servers_needed`). `repeatable` and `n` stay null
+the comparison needs (`asrbench.grid.servers_needed`). Its `text` pools the windows' text
+counts into `differing_share` and `chunk_late_share`, with `investigate` naming each share
+above its limit; it is unavailable without the map. `repeatable` and `n` stay null
 while a figure is missing (no map yet) or infinite, or a window is void or failed. `asrbench.grid.pass_rule` applies the
 comparison's rule to two routes' server values. It takes bare values: the caller checks
 window health first, and applies the rule a second time with Riva's `text_p99_strict_s` to
