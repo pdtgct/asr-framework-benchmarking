@@ -303,8 +303,9 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
         running.stop()
     text_map = grid.text_map(map_receipt)
     (entries,) = text_map["clips"].values()
-    # 0.4 s at 80 ms: five chunks; words on chunks 2 and 4, the final last.
-    assert entries == [[1, "w1"], [3, "w1 w2"], [4, "w1 w2 w3"]]
+    # 0.4 s at 80 ms: five chunks; words on chunks 2 and 4. The final
+    # word comes after the end signal and gives no entry.
+    assert entries == [[1, "w1"], [3, "w1 w2"]]
     with pytest.raises(grid.GridError, match="not on the grid"):
         grid.window_measures(map_receipt)
     with pytest.raises(grid.GridError, match="off the grid"):
@@ -582,11 +583,12 @@ def test_map_entries_follow_normalized_growth_and_bind_strictly() -> None:
         "a dog",
         "a dog ran",
     ]
+    # "a dog ran" came in the fifth response, after the last audio
+    # message: it completes no chunk and gives no entry.
     assert grid.text_map(grown)["clips"]["c.wav"] == [
         [0, "the"],
         [1, "the cat"],
         [3, "a dog"],
-        [3, "a dog ran"],
     ]
     # A receipt that declares no build binds nothing, on either side.
     unbuilt = json.loads(json.dumps(receipt))
@@ -604,3 +606,173 @@ def test_map_entries_follow_normalized_growth_and_bind_strictly() -> None:
     with pytest.raises(grid.GridError, match="engine_version"):
         grid._check_binding(built, other)
     grid._check_binding(built, receipt)
+
+
+def _map_receipt(
+    outcomes: list[dict[str, Any]], **workload: Any
+) -> dict[str, Any]:
+    return {
+        "run_id": "m",
+        "dataset": {},
+        "identity": {
+            "target": {"checkpoint": {"id": "ckpt", "revision": None}},
+            "recorded": {
+                "adapter": "riva-grpc/lane-engine",
+                "engine": {"version": "build-1"},
+                "precision": None,
+            },
+        },
+        "resolved_config": {
+            "workload": {"lanes": 32, "chunk_ms": 160, **workload}
+        },
+        "trials": [{"outcomes": outcomes}],
+    }
+
+
+def test_text_after_the_end_signal_gives_no_map_entry() -> None:
+    from asrbench import grid
+
+    outcome = {
+        "clip_name": "c.wav",
+        "transcript": "the cat sat",
+        "terminal_status": "completed",
+        "protocol_errors": [],
+        "chunk_send_times_s": [0.1, 0.2, 0.3],
+        "end_signal_sent_s": 2.5,
+        "response_receive_times_s": [1.0, 2.0, 3.0, 4.0],
+        "text_event_times_s": [1.0, 2.0, 3.0, 4.0],
+        # Response 2 answers the last chunk but arrives after the end
+        # signal; response 3 answers no chunk at all.
+        "text_event_texts": ["the", "the cat", "the cat sat", "the cat sat on"],
+    }
+    built = grid.text_map(_map_receipt([outcome]))
+    assert built["clips"]["c.wav"] == [[0, "the"], [1, "the cat"]]
+    # Without a recorded end signal only the response index decides.
+    del outcome["end_signal_sent_s"]
+    built = grid.text_map(_map_receipt([outcome]))
+    assert built["clips"]["c.wav"] == [
+        [0, "the"],
+        [1, "the cat"],
+        [2, "the cat sat"],
+    ]
+
+
+def test_chunk_late_matches_are_counted() -> None:
+    from asrbench import grid
+
+    tick = 0.16
+    first = 1.0
+    dues = [first + i * tick for i in range(3)]
+    outcome = {
+        "label": "t0-lane0-i0",
+        "clip_name": "c.wav",
+        "terminal_status": "",
+        "protocol_errors": [],
+        "transcript": "the cat sat",
+        "chunk_send_times_s": dues,
+        "response_receive_times_s": [],
+        # "the" 10 ms after its chunk; "the cat" a whole tick late;
+        # "the cat sat" never matches.
+        "text_event_times_s": [dues[0] + 0.01, dues[1] + tick + 0.01],
+        "text_event_texts": ["the", "the cat"],
+        "protocol_extras": {"grid_first_chunk_due_s": first, "grid_chunks": 3},
+    }
+    text_map = {
+        "clips": {"c.wav": [[0, "the"], [1, "the cat"], [2, "the dog"]]}
+    }
+    trial = {"outcomes": [outcome]}
+    values, accounting = grid.text_delays(
+        trial, (0.0, 10.0), text_map, tick, "realtime-ws"
+    )
+    assert accounting["matched"] == 2
+    assert accounting["chunk_late"] == 1
+    assert accounting["differing"] == 1
+    assert values[2] == -math.inf
+
+
+def test_text_check_reads_a_pass_off_the_grid() -> None:
+    from asrbench import grid
+
+    tick = 0.16
+
+    def session(
+        texts: list[str], times: list[float], ok: bool = True
+    ) -> dict[str, Any]:
+        dues = [1.0 + i * tick for i in range(3)]
+        return {
+            "label": "t0-lane0-i0",
+            "clip_name": "c.wav",
+            "terminal_status": "" if ok else "errored",
+            "protocol_errors": [],
+            "transcript": texts[-1] if ok else None,
+            "chunk_scheduled_times_s": dues,
+            "chunk_send_times_s": dues,
+            "text_event_times_s": times,
+            "text_event_texts": texts,
+        }
+
+    text_map = grid.text_map(
+        _map_receipt(
+            [
+                {
+                    "clip_name": "c.wav",
+                    "transcript": "the cat",
+                    "terminal_status": "completed",
+                    "protocol_errors": [],
+                    "chunk_send_times_s": [0.1, 0.2, 0.3],
+                    "response_receive_times_s": [1.0, 2.0, 3.0],
+                    "text_event_times_s": [1.0, 2.0],
+                    "text_event_texts": ["the", "the cat"],
+                }
+            ]
+        )
+    )
+    assert text_map["clips"]["c.wav"] == [[0, "the"], [1, "the cat"]]
+    receipt = _map_receipt(
+        [
+            session(["the", "the cat"], [1.01, 1.17]),  # on time
+            session(["the", "the cat"], [1.01, 1.33]),  # second a tick late
+            session(["the", "the dog"], [1.01, 1.17]),  # second differs
+            session(["x"], [1.0], ok=False),  # failed
+        ]
+    )
+    receipt["identity"]["recorded"]["adapter"] = "realtime-ws/lane-engine"
+    checked = grid.text_check(receipt, text_map)
+    assert checked["sessions"] == 4 and checked["failed_sessions"] == 1
+    assert checked["entries"] == 6 and checked["matched"] == 5
+    assert checked["chunk_late"] == 1 and checked["differing"] == 1
+    assert checked["chunk_late_share"] == pytest.approx(0.2)
+    assert checked["differing_clips"] == ["c.wav"]
+    on_grid = json.loads(json.dumps(receipt))
+    on_grid["resolved_config"]["workload"]["window_s"] = 60
+    with pytest.raises(grid.GridError, match="off the grid"):
+        grid.text_check(on_grid, text_map)
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "two-route-websocket.json",
+        "two-route-riva.json",
+        "riva-text-map.json",
+        "websocket-text-check.json",
+    ],
+)
+def test_two_route_presets_resolve_and_send_their_options(
+    tmp_path: Path, preset: str
+) -> None:
+    from asrbench.adapters.lane_engine import LaneEngineAdapter
+    from asrbench.config import resolve
+    from asrbench.runner import _refuse_unsent_options
+    from tests.test_corpus_run import _manifest
+
+    manifest = _manifest(tmp_path)
+    config = resolve(
+        preset_path=Path("presets") / preset,
+        env={},
+        overrides={("workload", "manifest", "path"): str(manifest)},
+    )
+    adapter = LaneEngineAdapter(
+        "asrbench-load", transport=config.target.transport
+    )
+    _refuse_unsent_options(adapter, config.workload)

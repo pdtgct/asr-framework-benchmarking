@@ -87,6 +87,7 @@ def _request(
     chunk_ms: int = 80,
     timeout_s: float = 2.0,
     rate: int = _RATE,
+    language: str | None = None,
 ) -> SessionRequest:
     return SessionRequest(
         endpoint_url=url,
@@ -99,6 +100,7 @@ def _request(
         lifecycle="full",
         pace=True,
         sample_rate_hertz=rate,
+        language=language,
     )
 
 
@@ -1098,3 +1100,23 @@ def test_the_engine_adapter_imports_only_the_standard_library() -> None:
                     name,
                     top,
                 )
+
+
+@needs_engine
+@pytest.mark.parametrize("language", ["en", None])
+def test_both_clients_send_the_language_in_session_update(
+    tmp_path: Path, language: str | None
+) -> None:
+    # The server detects the language when session.update carries none,
+    # so a workload's language must reach the update the client sends.
+    clip = _clip(tmp_path, 0.3)
+
+    async def body(fake: FakeRealtime) -> list[list[dict[str, Any]]]:
+        await _both(fake, _request(fake.url, clip, language=language))
+        return [list(c.updates) for c in fake.connections]
+
+    sent = _serve(body)
+    want: dict[str, Any] = {"type": "session.update", "model": "ok"}
+    if language is not None:
+        want["language"] = language
+    assert sent == [[want], [want]]

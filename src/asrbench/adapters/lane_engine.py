@@ -61,7 +61,7 @@ class LaneEngineAdapter:
     #: no field that declares the rate, so only 16 kHz is sent. The grid
     #: schedule's options are sent by the engine on both transports.
     supported_workload_options: frozenset[str] = frozenset(
-        {"end_signal_delay_ms", "window_s"}
+        {"end_signal_delay_ms", "window_s", "language"}
     )
     supported_sample_rates = frozenset({16_000})
 

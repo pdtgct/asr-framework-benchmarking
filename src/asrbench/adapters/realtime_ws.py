@@ -2,7 +2,7 @@
 
 The dialect, as vLLM core implements it:
 
-    C->S  session.update            {model}          -> validates model
+    C->S  session.update            {model[, language]} -> validates model
     C->S  input_audio_buffer.commit {final: false}   -> STARTS generation
     C->S  input_audio_buffer.append {audio: b64}     -> paced PCM16 @16k
     C->S  input_audio_buffer.commit {final: true}    -> closes audio
@@ -93,7 +93,7 @@ class RealtimeWebSocketAdapter:
     #: is sent separately. Word time offsets are not a field of this
     #: dialect. The runner refuses a non-default value outside this set
     #: before the session starts.
-    supported_workload_options: frozenset[str] = frozenset()
+    supported_workload_options: frozenset[str] = frozenset({"language"})
 
     def __init__(
         self,
@@ -374,6 +374,8 @@ class RealtimeWebSocketAdapter:
                     "type": "session.update",
                     "model": request.model,
                 }
+                if request.language:
+                    update["language"] = request.language
                 if request.cadence_ms is not None:
                     update["cadence"] = f"{request.cadence_ms}ms"
                 await send(update)

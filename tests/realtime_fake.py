@@ -30,6 +30,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from aiohttp import WSMsgType, web
 
@@ -44,6 +45,8 @@ class Connection:
     """What one client socket did."""
 
     model: str = ""
+    #: Each ``session.update`` exactly as the client sent it.
+    updates: list[dict[str, Any]] = field(default_factory=list)
     kinds: list[str] = field(default_factory=list)
     audio_bytes: int = 0
     opened_at: float = 0.0
@@ -106,6 +109,7 @@ class FakeRealtime:
                 kind = event.get("type")
                 record.kinds.append(_kind(event))
                 if kind == "session.update":
+                    record.updates.append(event)
                     record.model = str(event.get("model"))
                     if record.model == "error-before-update":
                         await socket.send_str(

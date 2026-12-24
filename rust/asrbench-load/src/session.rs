@@ -2,7 +2,7 @@
 //! `asrbench.adapters.realtime_ws.RealtimeWebSocketAdapter` drives it:
 //!
 //! ```text
-//! C->S  session.update            {model[, cadence]}
+//! C->S  session.update            {model[, language][, cadence]}
 //! S->C  session.created, session.updated
 //!       (cohort barrier: `admitted` to Python, wait for `release`)
 //! C->S  input_audio_buffer.commit {final: false}   starts generation
@@ -469,11 +469,7 @@ async fn drive(
         socket.fd = fd;
     }
 
-    let mut update = json!({"type": "session.update", "model": request.model});
-    if let Some(cadence) = request.cadence_ms {
-        update["cadence"] = Value::String(format!("{cadence}ms"));
-    }
-    send(socket, &update).await?;
+    send(socket, &session_update(request)).await?;
 
     let ack_none = request.session_ack == "none";
     let mut assumed = false;
@@ -677,6 +673,19 @@ async fn drive(
     Ok(())
 }
 
+/// The `session.update` message: the model, the workload's language when
+/// it has one (the server otherwise detects it), and the cadence.
+fn session_update(request: &SessionRequest) -> Value {
+    let mut update = json!({"type": "session.update", "model": request.model});
+    if let Some(language) = request.language.as_deref().filter(|l| !l.is_empty()) {
+        update["language"] = Value::String(language.to_owned());
+    }
+    if let Some(cadence) = request.cadence_ms {
+        update["cadence"] = Value::String(format!("{cadence}ms"));
+    }
+    update
+}
+
 async fn send(socket: &SharedSocket, payload: &Value) -> Result<(), String> {
     let mut socket = socket.lock().await;
     let sink = socket
@@ -729,6 +738,26 @@ mod tests {
         for (got, want) in targets.iter().zip([10.08, 10.16, 10.21]) {
             assert!((got - want).abs() < 1e-9, "{got} != {want}");
         }
+    }
+
+    #[test]
+    fn session_update_carries_the_language_when_there_is_one() {
+        let line = r#"{"endpoint_url":"ws://h/v1/realtime","model":"m","clip_path":"/c.wav","label":"t0-lane0-i0","chunk_ms":160,"cadence_ms":null,"timeout_s":30,"lifecycle":"full","pace":true,"language":"en"}"#;
+        let mut request: SessionRequest = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            session_update(&request),
+            json!({"type": "session.update", "model": "m", "language": "en"})
+        );
+        request.language = None;
+        assert_eq!(
+            session_update(&request),
+            json!({"type": "session.update", "model": "m"})
+        );
+        request.language = Some(String::new());
+        assert_eq!(
+            session_update(&request),
+            json!({"type": "session.update", "model": "m"})
+        );
     }
 
     #[test]
