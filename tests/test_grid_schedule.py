@@ -481,8 +481,10 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     # faster than all others; strict counts it as slowest.
     other = {"clips": {"c.wav": [[4, "the dog"]]}}
     riva = session(1, 1.60, True)
-    riva["response_receive_times_s"] = [1.61, 1.77, 1.93, 2.09, 2.25]
-    riva["text_event_times_s"] = [2.0, 2.27]
+    # Five chunk responses, then the end signal's flush; every text event
+    # is also a response.
+    riva["response_receive_times_s"] = [1.61, 1.77, 1.93, 2.09, 2.25, 2.27]
+    riva["text_event_times_s"] = [2.09, 2.27]
     riva["text_event_texts"] = ["the", "the cat"]
     riva_trial = {"grid": record, "outcomes": [riva]}
     delays, accounting = grid.text_delays(riva_trial, window, other, tick)
@@ -503,11 +505,26 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     delays, accounting = grid.text_delays(steady_trial, window, entries, tick)
     assert delays == [pytest.approx(1.93 - 1.92), pytest.approx(2.25 - 2.08)]
     assert accounting["differing"] == 2
-    # Text that matched before its chunk was due matches, with delay 0;
-    # whether an entry differs does not depend on arrival times.
+    # Text that matched before its chunk was due matches, with a negative
+    # delay; whether an entry differs does not depend on arrival times.
     early = {"clips": {"c.wav": [[3, "the cat"]]}}
     delays, accounting = grid.text_delays(steady_trial, window, early, tick)
-    assert delays == [0.0] and accounting["differing"] == 0
+    assert delays == [pytest.approx(1.61 - 2.08)]
+    assert accounting["differing"] == 0
+    # A later matching change does not move it: the delay runs to the
+    # first matching event.
+    grown = dict(steady)
+    grown["text_event_times_s"] = [1.61, 2.25]
+    grown["text_event_texts"] = ["the cat", "the cat sat"]
+    grown_trial = {"grid": record, "outcomes": [grown]}
+    delays, _ = grid.text_delays(grown_trial, window, early, tick)
+    assert delays == [pytest.approx(1.61 - 2.08)]
+    # A chunk the server never answered counts as slowest.
+    unanswered = dict(steady)
+    unanswered["response_receive_times_s"] = [1.61, 1.77]
+    unanswered_trial = {"grid": record, "outcomes": [unanswered]}
+    delays, _ = grid.text_delays(unanswered_trial, window, entries, tick)
+    assert delays == [math.inf, math.inf]
     assert grid.final_latencies(clean, window) == [pytest.approx(0.02)]
     assert grid.normalize_text("Don't  stop, NOW!") == "don't stop now"
     # A completed session whose last event came over 10 s late fails.

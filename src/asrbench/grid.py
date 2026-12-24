@@ -56,13 +56,14 @@ TEXT_DELAY_DEFINITION = (
     "counts when its chunk was due in the window. Cases in order: a "
     "session that failed, or a chunk it did not send, counts as slower "
     "than every other; when an event of the session matches, the delay "
-    "runs to the first match at or after the due time (0 when the text "
-    "already matched then), slower than every other above "
-    "TEXT_MATCH_LIMIT_S; an entry that no event of the session matches "
-    "differs: on riva-grpc it runs from the response to its chunk to the "
-    "first response whose text (that of the latest text event at or "
-    "before it) is at least as long as the entry's, else to the last "
-    "response; on realtime-ws it counts as faster than every other."
+    "runs to the first matching event (negative if it came before the "
+    "due time), slower than every other above TEXT_MATCH_LIMIT_S; an entry "
+    "that no event of the session matches differs: on riva-grpc it runs "
+    "from the response to its chunk to the first response whose text "
+    "(that of the latest text event at or before it) is at least as long "
+    "as the entry's, else to the last response, and a chunk without a "
+    "response counts as slower than every other; on realtime-ws it "
+    "counts as faster than every other."
 )
 TEXT_MAP_DEFINITION = (
     "For each clip, the normalized cumulative text after each response "
@@ -273,10 +274,9 @@ def text_delays(
             wanted = normalize_text(text)
             matching = [at for at, have in events if have.startswith(wanted)]
             if matching:
-                # The first match at or after the due time; text that
-                # already matched when the chunk was due has delay 0.
-                found = next((at for at in matching if at >= due), due)
-                delay = found - due
+                # To the first matching event, signed: the map comes from
+                # another run, so the text can arrive before its chunk.
+                delay = matching[0] - due
                 if delay > TEXT_MATCH_LIMIT_S:
                     late += 1
                     delay = math.inf
@@ -315,22 +315,20 @@ def _differing_riva_delay(
     From the response to ``chunk``, the first response whose text, the
     latest text event at or before it, is at least as long as ``wanted``;
     else the last response. Response and event times share one strictly
-    increasing clock, so an event names its response.
+    increasing clock, so an event names its response. A chunk without a
+    response counts as slower than every other.
     """
-    start = chunk if chunk < len(responses) else len(responses)
+    if chunk >= len(responses):
+        return math.inf
     index = 0
     text = ""
-    for at in responses[start:]:
+    for at in responses[chunk:]:
         while index < len(events) and events[index][0] <= at:
             text = events[index][1]
             index += 1
         if len(text) >= len(wanted):
             return at - due
-    if responses:
-        return (
-            max(responses[-1], events[-1][0] if events else responses[-1]) - due
-        )
-    return math.inf
+    return responses[-1] - due
 
 
 def _scheduled_chunks(

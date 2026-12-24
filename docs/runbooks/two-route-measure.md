@@ -114,12 +114,13 @@ compared after the measure's normalization: lower case, letters, digits and apos
 only, single spaces.
 
 A text entry takes the first of these cases: the session failed or did not send the chunk
-(slowest); an event of the session matches (the delay to the first match at or after the
-due time, 0 when the text already matched then, slowest above 10 s); or no event of the
+(slowest); an event of the session matches (the delay to the first matching event,
+negative if it came before the due time, slowest above 10 s); or no event of the
 session matches, and the entry **differs**, whatever the arrival times. On Riva a
 differing entry runs from the response to its chunk to the first response whose text (that
 of the latest text event at or before it) is at least as long as the entry's, else to the
-last response; on WebSocket it counts as faster than all others. Each window reports
+last response, and a chunk without a response counts as slowest; on WebSocket it counts
+as faster than all others. Each window reports
 `text_differing` and `text_differing_sessions`, and `text_p99_strict_s`, the p99 with every
 differing entry counted as slowest. If more than 1 % of the WebSocket entries differ in the
 repeatability check, find the cause before the comparison's plan is frozen. Per receipt it also gives
