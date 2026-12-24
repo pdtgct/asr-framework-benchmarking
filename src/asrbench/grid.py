@@ -141,12 +141,25 @@ def _end_due(outcome: Mapping[str, Any], tick: float, delay: float) -> float:
 
 
 def _failed(outcome: Mapping[str, Any]) -> bool:
-    """Whether a session did not end cleanly within the match limit."""
-    if outcome.get("terminal_status") != "completed":
+    """Whether a session did not complete, as ``reducers.is_completed``.
+
+    A session completes when a transcript arrived without a timeout, a
+    protocol error, an error code or an error detail. An adapter may also
+    name the failure in ``terminal_status``.
+    """
+    if outcome.get("transcript") is None or outcome.get("timed_out"):
         return True
-    if outcome.get("timed_out"):
+    if outcome.get("terminal_status") in (
+        "errored",
+        "timed_out",
+        "lane_unavailable",
+    ):
         return True
-    return bool(outcome.get("protocol_errors"))
+    return bool(
+        outcome.get("protocol_errors")
+        or outcome.get("error_code")
+        or outcome.get("error_detail")
+    )
 
 
 def final_latencies(

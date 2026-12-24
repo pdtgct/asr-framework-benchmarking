@@ -408,7 +408,8 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
         return {
             "label": f"t0-lane0-i{iteration}",
             "clip_name": "c.wav",
-            "terminal_status": "completed" if sent else "errored",
+            # The WebSocket path leaves terminal_status empty.
+            "terminal_status": "" if sent else "errored",
             "protocol_errors": [],
             "transcript": "the cat" if sent else None,
             "chunk_scheduled_times_s": dues,
