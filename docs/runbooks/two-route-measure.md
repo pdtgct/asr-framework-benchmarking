@@ -105,7 +105,8 @@ schedule without late restarts puts in the window), late restarts, sessions that
 audio, failed sessions, finals before the end signal, and the mean and minimum of live
 sessions. Each outcome records its planned first chunk and chunk count, so a session that
 failed keeps its due times. A window is void (`health.void`) when the lateness p99 is above
-5 ms; only the client's timer voids a window. It fails (`health.fail`) when the offered load
+5 ms; only the client's timer voids a window, and a window that sent no chunk has no
+lateness sample and is not void. It fails (`health.fail`) when the offered load
 is below 98 %, a session failed, its last event came more than 10 s after its end
 signal was due, or a final came before the end signal. Only Riva can report an early final:
 on WebSocket the final is `transcription.done`, which follows the end signal. Text is
@@ -113,10 +114,12 @@ compared after the measure's normalization: lower case, letters, digits and apos
 only, single spaces.
 
 A text entry takes the first of these cases: the session failed or did not send the chunk
-(slowest); an event matches (its delay, slowest above 10 s); or no event of the session
-matches, and the entry **differs**. On Riva a differing entry runs from the response to its
-chunk to the first response whose normalized text is at least as long as the entry's, else
-to the last event; on WebSocket it counts as faster than all others. Each window reports
+(slowest); an event of the session matches (the delay to the first match at or after the
+due time, 0 when the text already matched then, slowest above 10 s); or no event of the
+session matches, and the entry **differs**, whatever the arrival times. On Riva a
+differing entry runs from the response to its chunk to the first response whose text (that
+of the latest text event at or before it) is at least as long as the entry's, else to the
+last response; on WebSocket it counts as faster than all others. Each window reports
 `text_differing` and `text_differing_sessions`, and `text_p99_strict_s`, the p99 with every
 differing entry counted as slowest. If more than 1 % of the WebSocket entries differ in the
 repeatability check, find the cause before the comparison's plan is frozen. Per receipt it also gives
@@ -130,7 +133,9 @@ quantiles. It reports each figure's window differences, their median as a fracti
 route's mean, the standard deviation *s* between servers, and the servers per route that
 the comparison needs (`asrbench.grid.servers_needed`). `repeatable` and `n` stay null
 while a figure is missing (no map yet) or infinite, or a window is void or failed. `asrbench.grid.pass_rule` applies the
-comparison's rule to two routes' server values.
+comparison's rule to two routes' server values. It takes bare values: the caller checks
+window health first, and applies the rule a second time with Riva's `text_p99_strict_s` to
+say whether counting differing entries as slowest would change the verdict.
 
 ## CPU check without a GPU
 

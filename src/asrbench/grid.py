@@ -21,8 +21,10 @@ schedule and has at most :data:`MAP_MAX_LANES` lanes, where the server
 answers audio message ``i`` with response ``i``. :func:`window_measures`
 refuses such a receipt, so a map pass yields no grid figure.
 
-Quantiles are nearest rank over all values of a window, with an unmatched
-or missing value counted as slower than every other.
+Quantiles are nearest rank over all values of a window, with a failed or
+missing value counted as slower than every other. A text-map entry that no
+event of its session matches differs; :data:`TEXT_DELAY_DEFINITION` says
+how each transport counts it.
 """
 
 from __future__ import annotations
@@ -53,12 +55,14 @@ TEXT_DELAY_DEFINITION = (
     "a transcription.done whose text differs from the deltas'. An entry "
     "counts when its chunk was due in the window. Cases in order: a "
     "session that failed, or a chunk it did not send, counts as slower "
-    "than every other; a matching event gives its delay, slower than "
-    "every other above TEXT_MATCH_LIMIT_S; an entry that no event of the "
-    "session matches differs: on riva-grpc it runs from the response to "
-    "its chunk to the first response whose normalized text is at least "
-    "as long as the entry's, else to the last event; on realtime-ws it "
-    "counts as faster than every other."
+    "than every other; when an event of the session matches, the delay "
+    "runs to the first match at or after the due time (0 when the text "
+    "already matched then), slower than every other above "
+    "TEXT_MATCH_LIMIT_S; an entry that no event of the session matches "
+    "differs: on riva-grpc it runs from the response to its chunk to the "
+    "first response whose text (that of the latest text event at or "
+    "before it) is at least as long as the entry's, else to the last "
+    "response; on realtime-ws it counts as faster than every other."
 )
 TEXT_MAP_DEFINITION = (
     "For each clip, the normalized cumulative text after each response "
@@ -267,15 +271,11 @@ def text_delays(
                 strict.append(math.inf)
                 continue
             wanted = normalize_text(text)
-            found = next(
-                (
-                    at
-                    for at, have in events
-                    if at >= due and have.startswith(wanted)
-                ),
-                None,
-            )
-            if found is not None:
+            matching = [at for at, have in events if have.startswith(wanted)]
+            if matching:
+                # The first match at or after the due time; text that
+                # already matched when the chunk was due has delay 0.
+                found = next((at for at in matching if at >= due), due)
                 delay = found - due
                 if delay > TEXT_MATCH_LIMIT_S:
                     late += 1
@@ -289,18 +289,9 @@ def text_delays(
             if transport != "riva-grpc":
                 values.append(-math.inf)
                 continue
-            start = responses[chunk] if chunk < len(responses) else due
-            reached = next(
-                (
-                    at
-                    for at, have in events
-                    if at >= start and len(have) >= len(wanted)
-                ),
-                None,
+            values.append(
+                _differing_riva_delay(events, responses, chunk, due, wanted)
             )
-            if reached is None and events:
-                reached = events[-1][0]
-            values.append(math.inf if reached is None else reached - due)
         differing_sessions += session_differs
     return values, {
         "failed": failed,
@@ -310,6 +301,36 @@ def text_delays(
         "differing_sessions": differing_sessions,
         "strict": strict,
     }
+
+
+def _differing_riva_delay(
+    events: Sequence[tuple[float, str]],
+    responses: Sequence[float],
+    chunk: int,
+    due: float,
+    wanted: str,
+) -> float:
+    """Time a differing Riva entry by responses, not by text changes.
+
+    From the response to ``chunk``, the first response whose text, the
+    latest text event at or before it, is at least as long as ``wanted``;
+    else the last response. Response and event times share one strictly
+    increasing clock, so an event names its response.
+    """
+    start = chunk if chunk < len(responses) else len(responses)
+    index = 0
+    text = ""
+    for at in responses[start:]:
+        while index < len(events) and events[index][0] <= at:
+            text = events[index][1]
+            index += 1
+        if len(text) >= len(wanted):
+            return at - due
+    if responses:
+        return (
+            max(responses[-1], events[-1][0] if events else responses[-1]) - due
+        )
+    return math.inf
 
 
 def _scheduled_chunks(
@@ -420,8 +441,13 @@ def _fail(failed: int, premature: int, offered: float | None) -> list[str]:
 
 
 def _void(p99: float | None) -> list[str]:
-    """Only the client's timer voids a window."""
-    if p99 is None or p99 > LATENESS_P99_LIMIT_S:
+    """Only the client's timer voids a window.
+
+    A window with no lateness sample sent no chunk; that is the server's
+    failure, which offered load and failed sessions already count, not a
+    timer fault.
+    """
+    if p99 is not None and p99 > LATENESS_P99_LIMIT_S:
         return ["lateness_p99"]
     return []
 
@@ -484,6 +510,10 @@ def window_measures(
         _check_binding(text_map, receipt)
     adapter = str(receipt["identity"]["recorded"].get("adapter", ""))
     transport = adapter.split("/", 1)[0]
+    if transport not in ("realtime-ws", "riva-grpc"):
+        raise GridError(
+            f"grid measures need realtime-ws or riva-grpc, not {adapter}"
+        )
     records = []
     for trial in receipt["trials"]:
         grid = _grid(trial)

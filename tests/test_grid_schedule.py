@@ -469,6 +469,8 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     # Low offered load fails the window; it does not void it.
     assert "offered_load" in stalled_health["fail"]
     assert "offered_load" not in stalled_health["void"]
+    # No chunk sent means no lateness sample: a server failure, not a void.
+    assert stalled_health["void"] == [] and health["void"] == []
     # Text matches under the measure's normalization.
     clean = {"grid": record, "outcomes": [session(1, 1.60, True)]}
     text_map = {"clips": {"c.wav": [[4, "the CAT"]]}}
@@ -488,6 +490,24 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     assert accounting["differing"] == 1 and accounting["strict"] == [math.inf]
     delays, _ = grid.text_delays(riva_trial, window, other, tick, "realtime-ws")
     assert delays == [-math.inf]
+    # Riva records a text event only when the text changes, so a differing
+    # entry is timed by responses: the text already as long as the entry at
+    # the chunk's response gives that response; none long enough gives the
+    # last response.
+    steady = session(1, 1.60, True)
+    steady["response_receive_times_s"] = [1.61, 1.77, 1.93, 2.09, 2.25]
+    steady["text_event_times_s"] = [1.61]
+    steady["text_event_texts"] = ["the cat"]
+    steady_trial = {"grid": record, "outcomes": [steady]}
+    entries = {"clips": {"c.wav": [[2, "the dog"], [3, "the dog ran"]]}}
+    delays, accounting = grid.text_delays(steady_trial, window, entries, tick)
+    assert delays == [pytest.approx(1.93 - 1.92), pytest.approx(2.25 - 2.08)]
+    assert accounting["differing"] == 2
+    # Text that matched before its chunk was due matches, with delay 0;
+    # whether an entry differs does not depend on arrival times.
+    early = {"clips": {"c.wav": [[3, "the cat"]]}}
+    delays, accounting = grid.text_delays(steady_trial, window, early, tick)
+    assert delays == [0.0] and accounting["differing"] == 0
     assert grid.final_latencies(clean, window) == [pytest.approx(0.02)]
     assert grid.normalize_text("Don't  stop, NOW!") == "don't stop now"
     # A completed session whose last event came over 10 s late fails.
@@ -496,6 +516,14 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     late_trial = {"grid": record, "outcomes": [late]}
     assert grid.final_latencies(late_trial, window) == [math.inf]
     assert grid.window_health(late_trial, window)["failed_sessions"] == 1
+
+
+def test_grid_measures_refuse_an_unknown_transport() -> None:
+    from asrbench import grid
+
+    receipt = {"identity": {"recorded": {"adapter": "mock"}}, "trials": []}
+    with pytest.raises(grid.GridError, match="realtime-ws or riva-grpc"):
+        grid.window_measures(receipt)
 
 
 def test_map_entries_follow_normalized_growth_and_bind_strictly() -> None:
