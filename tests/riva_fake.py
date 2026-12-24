@@ -183,6 +183,17 @@ class FakeRiva(riva_asr_pb2_grpc.RivaSpeechRecognitionServicer):  # type: ignore
                 received_s += len(request.audio_content) / 2 / 16000
                 if len(audio_seen) % 2 == 0:
                     yield _frontier_response([(received_s, False, "P")])
+            if self.mode == "growing" and kind == "audio_content":
+                # One response per audio message, as the server answers
+                # message i with response i: the interim grows by a word
+                # on every second chunk and stays the same in between.
+                audio_seen = [
+                    item for item in sequence if item[0] == "audio_content"
+                ]
+                words = len(audio_seen) // 2
+                yield _response(
+                    "".join(f"w{n} " for n in range(1, words + 1)), final=False
+                )
             if self.mode == "per-chunk" and kind == "audio_content":
                 # One interim per audio chunk, sent as soon as it arrives.
                 yield _response("P", final=False)
@@ -228,6 +239,12 @@ class FakeRiva(riva_asr_pb2_grpc.RivaSpeechRecognitionServicer):  # type: ignore
             yield _response(self.transcript, final=True)
         elif self.mode == "cadence-frontier":
             yield _frontier_response([(received_s, True, self.transcript)])
+        elif self.mode == "growing":
+            audio_seen = [item for item in sequence if item[0] == "audio_content"]
+            yield _response(
+                "".join(f"w{n} " for n in range(1, len(audio_seen) // 2 + 2)),
+                final=True,
+            )
         elif self.mode == "per-chunk":
             # A trailing final: responses == chunks + 1.
             yield _response(self.transcript, final=True)
