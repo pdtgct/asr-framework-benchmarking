@@ -193,6 +193,27 @@ def _bindings() -> tuple[Binding, ...]:
             "request word end times; hard workload identity",
         ),
         (("workload", "lanes"), "closed-loop parallel lanes"),
+        (
+            ("workload", "end_signal_delay_ms"),
+            "end signal this long after the last chunk was due (lane engine)",
+        ),
+        (
+            ("workload", "restart_gap_ticks"),
+            "grid schedule: ticks from the end signal to the next first chunk",
+        ),
+        (
+            ("workload", "phase_seed"),
+            "grid schedule: seed of lane phases; null keeps lanes in phase",
+        ),
+        (("workload", "ramp_s"), "grid schedule: seconds before the window"),
+        (
+            ("workload", "window_s"),
+            "grid schedule: seconds that count; setting it turns the grid on",
+        ),
+        (
+            ("workload", "tail_s"),
+            "grid schedule: seconds of load after the window",
+        ),
         (("workload", "iterations"), "measured iterations per lane"),
         (
             ("workload", "warmup"),
@@ -575,6 +596,7 @@ def validate(config: ResolvedConfig, *, pin: bool = True) -> ResolvedConfig:
     _require_positive("warmup", workload.warmup, minimum=0)
     _require_positive("trials", workload.trials, minimum=1)
     _require_finite("timeout_s", workload.timeout_s, positive=True)
+    _check_grid(workload)
     if workload.rate_rps is not None:
         _require_finite("rate_rps", workload.rate_rps, positive=True)
     if workload.cadence_ms is not None and workload.cadence_ms < 1:
@@ -1042,6 +1064,40 @@ def _int_tuple(value: object, where: str) -> tuple[int, ...]:
             raise ConfigError(f"{where}[{index}] must be >= 1")
         items.append(number)
     return tuple(items)
+
+
+def _check_grid(workload: WorkloadSpec) -> None:
+    """Refuse a grid schedule that is incomplete or not paced."""
+    if workload.end_signal_delay_ms is not None:
+        _require_positive(
+            "end_signal_delay_ms", workload.end_signal_delay_ms, minimum=0
+        )
+    if workload.window_s is None:
+        for name in ("restart_gap_ticks", "phase_seed", "ramp_s", "tail_s"):
+            if getattr(workload, name) is not None:
+                raise ConfigError(f"{name} needs window_s (the grid schedule)")
+        return
+    _require_finite("window_s", workload.window_s, positive=True)
+    if (
+        workload.restart_gap_ticks is None
+        or workload.end_signal_delay_ms is None
+    ):
+        raise ConfigError(
+            "the grid schedule needs restart_gap_ticks and end_signal_delay_ms"
+        )
+    _require_positive(
+        "restart_gap_ticks", workload.restart_gap_ticks, minimum=1
+    )
+    for name in ("ramp_s", "tail_s"):
+        value = getattr(workload, name)
+        if value is not None:
+            _require_finite(name, value)
+            if value < 0:
+                raise ConfigError(f"{name} must be zero or positive")
+    if not workload.pacing:
+        raise ConfigError("the grid schedule needs pacing")
+    if workload.warmup:
+        raise ConfigError("the grid schedule has a ramp, not warmup sessions")
 
 
 def _scale_iterations(

@@ -7,6 +7,7 @@
 mod audio;
 mod clock;
 mod protocol;
+mod riva;
 mod session;
 
 use std::collections::HashMap;
@@ -120,7 +121,12 @@ async fn main() {
                         let finished = finished_tx.clone();
                         let task_label = label.clone();
                         let handle = sessions.spawn(async move {
-                            let outcome = session::run(request, barrier, lines, release_rx, stop_rx).await;
+                            let request = *request;
+                            let outcome = if request.transport == "riva-grpc" {
+                                riva::run(request, barrier, lines, release_rx, stop_rx).await
+                            } else {
+                                session::run(request, barrier, lines, release_rx, stop_rx).await
+                            };
                             let _ = finished.send((label, outcome));
                         });
                         task_labels.insert(handle.id(), task_label);

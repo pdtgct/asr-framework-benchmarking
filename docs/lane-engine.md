@@ -1,7 +1,11 @@
 # Lane engine
 
 Status: implemented for `realtime-ws` (`rust/asrbench-load`,
-`src/asrbench/adapters/lane_engine.py`, `tests/test_lane_engine.py`). The design was
+`src/asrbench/adapters/lane_engine.py`, `tests/test_lane_engine.py`) and, with protocol 3,
+for `riva-grpc` (`rust/asrbench-load/src/riva.rs`, `tests/test_grid_schedule.py`). Protocol
+3 adds the grid schedule's request fields (`transport`, `stream_start_s`,
+`end_signal_delay_ms`) and its trace; `docs/runbooks/two-route-measure.md` describes their
+use. The design was
 revised after its first review (two reviewers, both REQUEST CHANGES; every finding is
 applied below). This page states what the lane engine is, the protocol
 between it and the Python runner, the measurement changes that ship with it, and what must
@@ -73,7 +77,7 @@ monotonic clock.
 
 | Direction | `op` | Fields | Meaning |
 |---|---|---|---|
-| adapter to engine | `hello` | `protocol: 1` | First line |
+| adapter to engine | `hello` | `protocol: 3` | First line |
 | engine to adapter | `hello` | `protocol`, `clock`, `now_s`, `version` | Reply |
 | adapter to engine | `session` | `request` (every `SessionRequest` field), `barrier` | Start one session |
 | engine to adapter | `admitted` | `label` | `session.updated` arrived; only when `barrier` is true |
@@ -201,7 +205,6 @@ re-run its baseline.
 
 | Item | Trigger | Shape |
 |---|---|---|
-| `riva-grpc` in the engine | The realtime path passes live agreement | tonic client over the public Riva protos |
 | Offered load (roadmap step 4) | Closed-loop checkpoints are in use | Request rate and burstiness scheduled in the engine |
 | Other `realtime-ws` lifecycles | A server cleanup question needs them at scale | Port `disconnect`, `abort`, `late-start`, `no-start-commit` |
 | Engine binary digest in the receipt | A receipt field for client identity | Recorded beside the adapter name |

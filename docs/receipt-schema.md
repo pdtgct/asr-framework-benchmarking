@@ -3,7 +3,7 @@
 Generated from `asrbench.schema_doc`. Do not edit by hand.
 Regenerate with `uv run python -m asrbench.schema_doc`.
 
-Schema version: `asrbench-receipt/7`
+Schema version: `asrbench-receipt/8`
 
 Clock and definition strings below are the constants the receipt
 writes. Where `docs/metrics.md` and a constant disagree, the
@@ -134,7 +134,7 @@ compared and reported; a mismatch does not refuse:
 | `EMISSION_LAG_DEFINITION` | A word's audio ending to that word's first appearance in any output. Requires construction-time ground truth: silence of an exact frame count between known utterances. Not inferred by a forced aligner or a voice-activity detector. |
 | `EMISSION_LAG_UNAVAILABLE_REASON` | no_construction_ground_truth |
 | `FINALIZATION_CLOCK` | client_monotonic/last_audio_sample_sent_to_final_result_received |
-| `FINALIZATION_DEFINITION` | Seconds from the last audio sample sent to the final result received, on the client monotonic clock. A session that did not complete stays in n_total and contributes no sample. A negative on a completed session is kept. Not NVIDIA's "final latency" column: riva_streaming_asr_client pairs response i with chunk i and drops the trailing final, so its final column is riva_client_compat_final_s, never this metric. |
+| `FINALIZATION_DEFINITION` | Seconds from the last audio sample sent to the final result received, on the client monotonic clock. A session with a delayed end signal (end_signal_delay_ms) instead counts from when its end signal was due to its last transcript event, and its clock names that origin. A session that did not complete stays in n_total and contributes no sample. A negative on a completed session is kept. Not NVIDIA's "final latency" column: riva_streaming_asr_client pairs response i with chunk i and drops the trailing final, so its final column is riva_client_compat_final_s, never this metric. |
 | `FRONTIER_DEFINITION` | Accuracy against measured latency, one point per receipt, identified by lookahead frame count and the cadence that sets it. The millisecond label is carried beside the point and is not the identity. Latency is pooled TTFS p50 and accuracy is pooled micro WER, each under the clock and normalization policy the receipt already names. The Pareto edge is the set of points with no other point both faster and more accurate. A dominated point is a finding, not a pass failure. Cross-cadence transcript agreement is not computed. Points are grouped by comparison identity with lookahead frame count and cadence removed, so a lookahead sweep that also changes cadence is one series, and different hardware or checkpoints are not drawn on one edge. |
 | `FRONTIER_LAG_CLOCK` | client_monotonic/response_receive_minus_audio_processed |
 | `FRONTIER_LAG_DEFINITION` | For each audio_processed sample, client-monotonic receive time minus the sum of the audio clock origin and audio_processed at that sample. The origin is audio t=0 on the client clock (AUDIO_CLOCK_ORIGIN_DEFINITION), not first-audio-sent, which under real-time pacing is one chunk later and would bias every sample by minus chunk_ms. Negatives are kept. Invalid when audio_processed decreases on that stream. Unavailable when audio_processed or the audio clock origin is absent. An invalid or absent session stays in n_total and contributes no sample. Not response latency and not the Riva client compat statistic. |
@@ -147,6 +147,7 @@ compared and reported; a mismatch does not refuse:
 | `GOODPUT_DEFINITION` | Measured sessions that simultaneously were admitted, produced a first partial, met the named latency SLO on that session's own samples, completed, and — when a reference was declared — scored within the accuracy tolerance, divided by the measured cell wall span in seconds. Not computed while the sustainability policy is unevaluable, so a missing steady interval cannot become a goodput. |
 | `GPU_IDENTITY_CLIENT_PROBE` | client_probe |
 | `GPU_IDENTITY_SERVER_DECLARED` | server_declared |
+| `GRID_SCHEDULE_DEFINITION` | Lane engine only. Each lane has a grid of ticks chunk_ms apart, starting one second after the trial starts plus the lane's phase: a draw from [0, chunk_ms) seeded by phase_seed plus the trial index, or 0 for every lane when phase_seed is null. A session's chunk i is due at its stream start plus (i + 1) times chunk_ms, on a tick, a short last chunk included; the stream opens (the start commit, or the gRPC call and its config) at the stream start, one tick before the first chunk; the end signal is due end_signal_delay_ms after the last chunk was due. Each outcome records its planned first chunk and chunk count, so a session that failed keeps its due times. The next session of the lane is due to send its first chunk on the first tick at least restart_gap_ticks ticks after the end signal was due. If the previous session's adapter call has not returned by one tick before that, the lane waits for it and the first chunk goes on the first tick at least one tick after it returned: a late restart, counted on the session that follows. Lane k plays clips k, k plus lanes, and so on; the trial's record lists each clip's chunk count. A lane starts no session whose first chunk would be due after ramp_s plus window_s plus tail_s from the grid's start. Delays count from when the chunk or end signal was due; the window [ramp_s, ramp_s plus window_s) from the grid's start counts a final by its end signal's due time and a text by its chunk's due time. |
 | `HARDWARE_IDENTITY_DEFINITION` | The hard hardware identity is gpu_name, gpu_count, gpu_memory_mib, and gpu_identity_source. Those GPU fields are the server declaration when the target spec carries one, otherwise the client nvidia-smi probe, and gpu_identity_source says which. Driver version, client CPU, host, and probe status are warn-only and are not this identity. The run does not require a GPU. |
 | `HARDWARE_PROBE_NVIDIA_SMI` | nvidia-smi |
 | `INTERIM_CADENCE_CLOCK` | client_monotonic/inter_interim_arrival_interval |
@@ -220,7 +221,7 @@ compared and reported; a mismatch does not refuse:
 | `RTFX_VALIDITY_UNPACED` | unpaced |
 | `RTFX_VALIDITY_UNQUALIFIED` | pacing_fidelity_unavailable |
 | `RUNNER_HANG_GUARD_DEFINITION` | The runner hang guard waits the handshake bound, plus one timeout_s for the cohort barrier, plus one timeout_s for the final, plus the clip duration when pacing, plus 0.25 seconds. The handshake bound is timeout_s, or the larger of timeout_s and session_ack_grace_s when realtime-ws runs with session_ack none. realtime-ws may spend the handshake bound waiting for session.updated or a rejection and timeout_s again waiting for the final, and a peer may spend timeout_s at the barrier on the slowest handshake. The adapter owns each timeout_s and may return a partial outcome. The guard replaces the outcome only when the adapter does not return. |
-| `SCHEMA_VERSION` | asrbench-receipt/7 |
+| `SCHEMA_VERSION` | asrbench-receipt/8 |
 | `SDI_DEFINITION` | Alignment substitutions, deletions, and insertions counted separately from deletions_from_missing_transcript. The backtrace is deterministic: on a cost tie it prefers a substitution, then a deletion, then an insertion. |
 | `SERVER_AUDIO_RTFX_CLOCK` | client_monotonic/benchmark_wall_span |
 | `SERVER_AUDIO_RTFX_DEFINITION` | Offline only. Sum over completed requests of the server's audio_processed on the last result of each response, divided by the benchmark wall span: riva_asr_client's throughput numerator. gap_vs_clip is server audio over completed clip audio minus one. mismatch is true when the absolute gap exceeds SERVER_AUDIO_RTFX_MISMATCH_TOLERANCE, meaning the server counted a different amount of audio than the clip holds. Unavailable when a completed request carried no audio_processed. Not applicable in streaming mode. |
@@ -308,6 +309,12 @@ object is named once and then cited by path.
     - `iterations_per_stream`: null
     - `correctness_streams`: list
     - `performance_streams`: list
+    - `end_signal_delay_ms`: null
+    - `restart_gap_ticks`: null
+    - `phase_seed`: null
+    - `ramp_s`: null
+    - `window_s`: null
+    - `tail_s`: null
   - `target`: object
     - `endpoint_url`: string
     - `transport`: string
@@ -516,6 +523,11 @@ object is named once and then cited by path.
         - `audio_clock_origin_s`: null
         - `runner_started_s`: null
         - `runner_ended_s`: null
+        - `chunk_scheduled_times_s`: null
+        - `end_signal_scheduled_s`: null
+        - `end_signal_sent_s`: null
+        - `text_event_times_s`: null
+        - `text_event_texts`: null
     - `warmup_outcomes`: list[object] (same item shape as outcomes)
     - `reduction`: object
       - `counts`: object

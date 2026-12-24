@@ -24,7 +24,12 @@ from asrbench.outcome import (
 # reader does not have to know the outcome field's historical name.
 TTFS_CLOCK = NATIVE_LATENCY_CLOCK
 
-SCHEMA_VERSION = "asrbench-receipt/7"
+#: ``8`` adds the lane engine's grid-schedule trace to outcomes
+#: (``chunk_scheduled_times_s``, ``end_signal_scheduled_s``,
+#: ``end_signal_sent_s``, ``text_event_times_s``, ``text_event_texts``), a
+#: trial's ``grid`` record, and the grid workload fields, which are hashed
+#: only when set.
+SCHEMA_VERSION = "asrbench-receipt/8"
 
 #: Bumped when reducer or comparison-key semantics change. Replaces the
 #: git commit in the hard comparison key, so a docs-only commit does not
@@ -117,7 +122,10 @@ RESPONSE_LATENCY_DEFINITION = (
 )
 FINALIZATION_DEFINITION = (
     "Seconds from the last audio sample sent to the final result "
-    "received, on the client monotonic clock. A session that did not "
+    "received, on the client monotonic clock. A session with a delayed "
+    "end signal (end_signal_delay_ms) instead counts from when its end "
+    "signal was due to its last transcript event, and its clock names "
+    "that origin. A session that did not "
     "complete stays in n_total and contributes no sample. A negative "
     'on a completed session is kept. Not NVIDIA\'s "final latency" '
     "column: riva_streaming_asr_client pairs response i with chunk i and "
@@ -314,6 +322,31 @@ REALTIME_PACING_SCHEDULE_DEFINITION = (
     "measurement semantics 7 the aiohttp client slept chunk_ms after "
     "every chunk, the last included, so its finalization included one "
     "client sleep."
+)
+GRID_SCHEDULE_DEFINITION = (
+    "Lane engine only. Each lane has a grid of ticks chunk_ms apart, "
+    "starting one second after the trial starts plus the lane's phase: a "
+    "draw from [0, chunk_ms) seeded by phase_seed plus the trial index, "
+    "or 0 for every lane when phase_seed is null. A session's chunk i is "
+    "due at its stream start plus (i + 1) times chunk_ms, on a tick, a "
+    "short last chunk included; the stream opens (the start commit, or "
+    "the gRPC call and its config) at the stream start, one tick before "
+    "the first chunk; the end signal is due end_signal_delay_ms after the "
+    "last chunk was due. Each outcome records its planned first chunk and "
+    "chunk count, so a session that failed keeps its due times. The next "
+    "session "
+    "of the lane is due to send its first chunk on the first tick at "
+    "least restart_gap_ticks ticks after the end signal was due. If the "
+    "previous session's adapter call has not returned by one tick before "
+    "that, the lane waits for it and the first chunk goes on the first "
+    "tick at least one tick after it returned: a late restart, counted on "
+    "the session that follows. Lane k plays clips k, k plus lanes, and so "
+    "on; the trial's record lists each clip's chunk count. A lane starts "
+    "no session whose first chunk would be due after "
+    "ramp_s plus window_s plus tail_s from the grid's start. Delays count "
+    "from when the chunk or end signal was due; the window "
+    "[ramp_s, ramp_s plus window_s) from the grid's start counts a final "
+    "by its end signal's due time and a text by its chunk's due time."
 )
 ACHIEVED_CONCURRENCY_CLOCK = "client_monotonic/runner_session_interval"
 ACHIEVED_CONCURRENCY_DEFINITION = (

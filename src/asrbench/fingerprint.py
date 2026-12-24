@@ -30,6 +30,7 @@ from asrbench.definitions import (
     COMPARISON_AXIS,
     GPU_IDENTITY_CLIENT_PROBE,
     GPU_IDENTITY_SERVER_DECLARED,
+    GRID_SCHEDULE_DEFINITION,
 )
 from asrbench.resample import NARROWBAND_RATE, RESAMPLER
 from asrbench.spec import (
@@ -244,6 +245,18 @@ def workload_material(
         "trials": workload.trials,
         "warmup": workload.warmup,
     }
+    if workload.end_signal_delay_ms is not None:
+        # Absent unless set, so existing fingerprints do not move.
+        material["end_signal_delay_ms"] = workload.end_signal_delay_ms
+    if workload.window_s is not None:
+        material["grid_schedule"] = {
+            "definition": GRID_SCHEDULE_DEFINITION,
+            "phase_seed": workload.phase_seed,
+            "ramp_s": workload.ramp_s,
+            "restart_gap_ticks": workload.restart_gap_ticks,
+            "tail_s": workload.tail_s,
+            "window_s": workload.window_s,
+        }
     if workload.audio_condition != AUDIO_CONDITION_NATIVE:
         # Absent for native audio so existing fingerprints do not move.
         material["audio_condition"] = {

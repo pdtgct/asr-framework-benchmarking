@@ -171,6 +171,8 @@ def build_receipt(
                 "reduction": reduction,
             }
         )
+        if trial.get("grid") is not None:
+            rendered_trials[-1]["grid"] = trial["grid"]
     summary = summarize_trials(
         [item["reduction"] for item in rendered_trials],
         measured,

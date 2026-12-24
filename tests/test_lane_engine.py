@@ -349,10 +349,22 @@ _TIMED = {
     "protocol_extras",
     "error_detail",
 }
+#: Recorded by the engine only: the grid schedule's trace.
+_ENGINE_ONLY = {
+    "chunk_scheduled_times_s",
+    "end_signal_scheduled_s",
+    "end_signal_sent_s",
+    "text_event_times_s",
+    "text_event_texts",
+}
 
 
 def _comparable(outcome: SessionOutcome) -> dict[str, Any]:
-    data = {k: v for k, v in asdict(outcome).items() if k not in _TIMED}
+    data = {
+        k: v
+        for k, v in asdict(outcome).items()
+        if k not in _TIMED and k not in _ENGINE_ONLY
+    }
     extras = outcome.protocol_extras
     data["extras"] = {
         key: extras.get(key)

@@ -46,6 +46,10 @@ from asrbench.reporters import (
 from asrbench.runner import run_benchmark
 from asrbench.tracking import write_index
 
+# Target fields that may differ between servers of one configuration: where
+# the server listens and the name of the credential variable.
+REPEATABILITY_TARGET_EXEMPT = frozenset({"endpoint_url", "auth_env"})
+
 
 def main(argv: list[str] | None = None) -> int:
     """Run one subcommand.
@@ -125,6 +129,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     report_parser.add_argument("--out", type=Path)
 
+    grid_parser = sub.add_parser(
+        "grid-measure",
+        help="final latency, text delay and window health of grid receipts",
+    )
+    grid_parser.add_argument("receipts", nargs="+", type=Path)
+    grid_parser.add_argument("--map", type=Path, dest="text_map")
+    grid_parser.add_argument("--out", type=Path)
+
+    map_parser = sub.add_parser(
+        "text-map", help="build the text map from a riva-grpc map pass"
+    )
+    map_parser.add_argument("receipt", type=Path)
+    map_parser.add_argument("--out", type=Path, required=True)
+
+    repeat_parser = sub.add_parser(
+        "repeatability",
+        help="spread of one configuration's servers (one receipt each)",
+    )
+    repeat_parser.add_argument("receipts", nargs="+", type=Path)
+    repeat_parser.add_argument("--map", type=Path, dest="text_map")
+    repeat_parser.add_argument("--out", type=Path)
+
     _add_corpus_parsers(sub)
 
     args = parser.parse_args(argv)
@@ -162,6 +188,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _nvidia_table(args)
     if args.command == "corpus":
         return _corpus(args)
+    if args.command in ("grid-measure", "text-map", "repeatability"):
+        return _grid_command(args)
     raise ConfigError(f"unknown command {args.command}")
 
 
@@ -558,6 +586,79 @@ def _corpus(args: argparse.Namespace) -> int:
         f"{manifest.path}\n{manifest.id} {manifest.digest} "
         f"{len(manifest.clips)} clips {manifest.total_duration_s:.1f}s"
     )
+    return 0
+
+
+def _grid_command(args: argparse.Namespace) -> int:
+    from asrbench import grid
+
+    def load(path: Path) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return loaded
+
+    try:
+        if args.command == "text-map":
+            _write_json(args.out, grid.text_map(load(args.receipt)))
+            return 0
+        text_map = load(args.text_map) if args.text_map else None
+        receipts = [load(path) for path in args.receipts]
+        if args.command == "repeatability":
+            keys = {
+                json.dumps(
+                    [
+                        r.get("comparison_key"),
+                        r["identity"]["recorded"],
+                        r["resolved_config"]["workload"],
+                        {
+                            key: value
+                            for key, value in r["resolved_config"][
+                                "target"
+                            ].items()
+                            if key not in REPEATABILITY_TARGET_EXEMPT
+                        },
+                    ],
+                    sort_keys=True,
+                )
+                for r in receipts
+            }
+            if len(keys) != 1:
+                raise grid.GridError(
+                    "the receipts differ in comparison key, recorded "
+                    "identity, workload or target settings: one "
+                    "configuration only"
+                )
+        per_receipt: list[dict[str, Any]] = [
+            {
+                "receipt": str(path),
+                "windows": grid.window_measures(receipt, text_map),
+                "first_pass": (
+                    grid.first_pass_accuracy(receipt)
+                    if receipt["dataset"].get("manifest")
+                    else None
+                ),
+            }
+            for path, receipt in zip(args.receipts, receipts, strict=True)
+        ]
+        if args.command == "grid-measure":
+            result: Any = {
+                "measure_version": grid.GRID_MEASURE_VERSION,
+                "receipts": per_receipt,
+            }
+        else:
+            result = {
+                "measure_version": grid.GRID_MEASURE_VERSION,
+                "receipts": per_receipt,
+                "repeatability": grid.repeatability(
+                    [item["windows"] for item in per_receipt]
+                ),
+            }
+    except grid.GridError as error:
+        print(f"asrbench: {error}", file=sys.stderr)
+        return 2
+    text = json.dumps(result, indent=2, allow_nan=True) + "\n"
+    if args.out is not None:
+        args.out.write_text(text, encoding="utf-8")
+    sys.stdout.write(text)
     return 0
 
 

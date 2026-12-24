@@ -38,8 +38,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::audio;
 use crate::clock::{now_s, sleep_until_s, utc_timestamp};
 use crate::protocol::{
-    FINALIZATION_CLOCK, NATIVE_LATENCY_CLOCK, PACING_SCHEDULE, RESPONSE_LATENCY_CLOCK,
-    SessionOutcome, SessionRequest, admitted,
+    END_SIGNAL_CLOCK, FINALIZATION_CLOCK, NATIVE_LATENCY_CLOCK, PACING_SCHEDULE,
+    RESPONSE_LATENCY_CLOCK, SessionOutcome, SessionRequest, admitted,
 };
 
 /// Python's reply to `admitted`.
@@ -58,6 +58,8 @@ pub enum Stop {
 struct Shared {
     outcome: SessionOutcome,
     final_commit_at: Option<f64>,
+    /// The concatenated deltas so far.
+    text: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -110,6 +112,40 @@ fn truthy(value: Option<&Value>) -> bool {
 /// may be sent.
 pub fn pace_target(start_s: f64, scheduled_ms: f64, frame_ms: f64) -> f64 {
     start_s + (scheduled_ms + frame_ms) / 1000.0
+}
+
+/// The length a frame is paced at. On a scheduled start (the grid) every
+/// chunk, a short last one included, takes one tick, so chunk `i` is due at
+/// `start + (i + 1) * chunk_ms`; otherwise a frame takes its audio length.
+pub fn frame_ms(request: &SessionRequest, frame: &[u8]) -> f64 {
+    if request.stream_start_s.is_some() {
+        request.chunk_ms as f64
+    } else {
+        audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0
+    }
+}
+
+/// The scheduled stream start: `stream_start_s` when the request sets one,
+/// after sleeping until it, else now.
+pub async fn stream_start(request: &SessionRequest) -> f64 {
+    match request.stream_start_s {
+        Some(start) => {
+            sleep_until_s(start).await;
+            start
+        }
+        None => now_s(),
+    }
+}
+
+/// When a request sets `end_signal_delay_ms`, sleep until the end signal is
+/// due, that long after the last chunk was due, and return that moment.
+pub async fn end_signal_wait(request: &SessionRequest, last_due_s: Option<f64>) -> Option<f64> {
+    let (Some(delay), Some(last)) = (request.end_signal_delay_ms, last_due_s) else {
+        return None;
+    };
+    let due = last + delay as f64 / 1000.0;
+    sleep_until_s(due).await;
+    Some(due)
 }
 
 /// Drive one session and return what was observed. Never fails: every
@@ -306,6 +342,22 @@ async fn drive(
                 }
                 Some("transcription.delta") => {
                     state.outcome.interim_count += 1;
+                    if let Some(Value::String(delta)) = event.get("delta") {
+                        if !delta.is_empty() {
+                            state.text.push_str(delta);
+                            let text = state.text.clone();
+                            state
+                                .outcome
+                                .text_event_times_s
+                                .get_or_insert_with(Vec::new)
+                                .push(arrival);
+                            state
+                                .outcome
+                                .text_event_texts
+                                .get_or_insert_with(Vec::new)
+                                .push(text);
+                        }
+                    }
                     if truthy(event.get("delta")) {
                         // The sender can stamp a later chunk between this
                         // arrival and the lock: read only sends at or before
@@ -335,8 +387,29 @@ async fn drive(
                         event.get("usage").cloned().unwrap_or(Value::Null),
                     );
                     state.outcome.final_received_s = Some(arrival);
-                    let origin = state.outcome.last_audio_sent_s.or(state.final_commit_at);
-                    if let Some(origin) = origin {
+                    // The last event is a text event when it changes the
+                    // text that the deltas built.
+                    if let Some(done) = state.outcome.transcript.clone() {
+                        if done != state.text {
+                            state.text = done.clone();
+                            state
+                                .outcome
+                                .text_event_times_s
+                                .get_or_insert_with(Vec::new)
+                                .push(arrival);
+                            state
+                                .outcome
+                                .text_event_texts
+                                .get_or_insert_with(Vec::new)
+                                .push(done);
+                        }
+                    }
+                    if let Some(origin) = state.outcome.end_signal_scheduled_s {
+                        state.outcome.final_latency_s = Some(arrival - origin);
+                        state.outcome.final_latency_clock = END_SIGNAL_CLOCK.into();
+                    } else if let Some(origin) =
+                        state.outcome.last_audio_sent_s.or(state.final_commit_at)
+                    {
                         state.outcome.final_latency_s = Some(arrival - origin);
                         state.outcome.final_latency_clock = FINALIZATION_CLOCK.into();
                     }
@@ -470,6 +543,12 @@ async fn drive(
         return Ok(());
     }
 
+    // A lane with a phase waits for its next tick before the start commit,
+    // so the commit and the first chunk stay together.
+    let phased_start = match request.stream_start_s {
+        Some(_) => Some(stream_start(request).await),
+        None => None,
+    };
     // The non-final commit is what starts generation.
     send(
         socket,
@@ -477,7 +556,7 @@ async fn drive(
     )
     .await?;
 
-    let start = now_s();
+    let start = phased_start.unwrap_or_else(now_s);
     {
         let mut state = shared.lock().unwrap();
         state.outcome.audio_clock_origin_s = Some(start);
@@ -489,14 +568,39 @@ async fn drive(
             );
         }
     }
+    // A writer task sends what the timer loop queues, in order, so a slow
+    // socket delays the bytes but never the next chunk's timer, as the gRPC
+    // request stream does.
+    let (queue, mut queued) = mpsc::unbounded_channel::<Value>();
+    let writer_socket = socket.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(payload) = queued.recv().await {
+            send(&writer_socket, &payload).await?;
+        }
+        Ok::<(), String>(())
+    });
+    // Aborts the writer if this future is dropped (a stop) before it is
+    // joined below.
+    struct Writer(Option<JoinHandle<Result<(), String>>>);
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut writer = Writer(Some(writer));
     let mut scheduled_ms = 0.0_f64;
     let mut streamed = true;
     for frame in &frames {
-        if request.pace {
-            let frame_ms = audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0;
-            sleep_until_s(pace_target(start, scheduled_ms, frame_ms)).await;
+        let due = if request.pace {
+            let due = pace_target(start, scheduled_ms, frame_ms(request, frame));
+            sleep_until_s(due).await;
             scheduled_ms += request.chunk_ms as f64;
-        }
+            Some(due)
+        } else {
+            None
+        };
         if flags.borrow().done {
             streamed = false;
             break;
@@ -514,32 +618,61 @@ async fn drive(
             if let Some(times) = state.outcome.chunk_send_times_s.as_mut() {
                 times.push(sent);
             }
+            state
+                .outcome
+                .chunk_scheduled_times_s
+                .get_or_insert_with(Vec::new)
+                .push(due.unwrap_or(sent));
         }
         let payload = json!({
             "type": "input_audio_buffer.append",
             "audio": base64::engine::general_purpose::STANDARD.encode(frame),
         });
-        send(socket, &payload).await?;
+        if queue.send(payload).is_err() {
+            // The writer failed; its error is returned below.
+            streamed = false;
+            break;
+        }
     }
 
     if streamed {
-        shared.lock().unwrap().final_commit_at = Some(now_s());
-        send(
-            socket,
-            &json!({"type": "input_audio_buffer.commit", "final": true}),
-        )
-        .await?;
-        if tokio::time::timeout(timeout, flags.wait_for(|f| f.done))
-            .await
-            .is_err()
-        {
-            shared
+        if request.end_signal_delay_ms.is_some() {
+            let last = shared
                 .lock()
                 .unwrap()
                 .outcome
-                .protocol_extras
-                .insert("timed_out".into(), Value::Bool(true));
+                .chunk_scheduled_times_s
+                .as_ref()
+                .and_then(|t| t.last().copied());
+            let due = end_signal_wait(request, last).await;
+            // Stamped before the send can yield, as the first chunk is.
+            let mut state = shared.lock().unwrap();
+            state.outcome.end_signal_sent_s = Some(now_s());
+            state.outcome.end_signal_scheduled_s = due.or(state.outcome.end_signal_sent_s);
         }
+        shared.lock().unwrap().final_commit_at = Some(now_s());
+        let _ = queue.send(json!({"type": "input_audio_buffer.commit", "final": true}));
+    }
+    drop(queue);
+    // Await through the guard, so a stop during the wait still aborts the
+    // writer and releases the socket.
+    let joined = writer.0.as_mut().expect("the writer is joined once").await;
+    writer.0 = None;
+    match joined {
+        Ok(result) => result?,
+        Err(error) => return Err(format!("RuntimeError: writer task: {error}")),
+    }
+    if streamed
+        && tokio::time::timeout(timeout, flags.wait_for(|f| f.done))
+            .await
+            .is_err()
+    {
+        shared
+            .lock()
+            .unwrap()
+            .outcome
+            .protocol_extras
+            .insert("timed_out".into(), Value::Bool(true));
     }
     Ok(())
 }
