@@ -654,8 +654,11 @@ async fn drive(
         let _ = queue.send(json!({"type": "input_audio_buffer.commit", "final": true}));
     }
     drop(queue);
-    let handle = writer.0.take().expect("the writer is joined once");
-    match handle.await {
+    // Await through the guard, so a stop during the wait still aborts the
+    // writer and releases the socket.
+    let joined = writer.0.as_mut().expect("the writer is joined once").await;
+    writer.0 = None;
+    match joined {
         Ok(result) => result?,
         Err(error) => return Err(format!("RuntimeError: writer task: {error}")),
     }

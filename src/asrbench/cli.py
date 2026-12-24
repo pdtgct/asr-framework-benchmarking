@@ -599,11 +599,21 @@ def _grid_command(args: argparse.Namespace) -> int:
         text_map = load(args.text_map) if args.text_map else None
         receipts = [load(path) for path in args.receipts]
         if args.command == "repeatability":
-            keys = {r.get("comparison_key") for r in receipts}
+            keys = {
+                json.dumps(
+                    [
+                        r.get("comparison_key"),
+                        r["identity"]["recorded"],
+                        r["resolved_config"]["workload"],
+                    ],
+                    sort_keys=True,
+                )
+                for r in receipts
+            }
             if len(keys) != 1:
                 raise grid.GridError(
-                    "the receipts have different comparison keys: one "
-                    "configuration only"
+                    "the receipts differ in comparison key, recorded "
+                    "identity or workload: one configuration only"
                 )
         per_receipt: list[dict[str, Any]] = [
             {

@@ -56,8 +56,9 @@ TEXT_DELAY_DEFINITION = (
     "was not sent, counts as slower than every other."
 )
 TEXT_MAP_DEFINITION = (
-    "For each clip, the cumulative text after each response that "
-    "changed it, keyed by the chunk that response answers: response i "
+    "For each clip, the normalized cumulative text after each response "
+    "that made it longer than any before, keyed by the chunk that "
+    "response answers: response i "
     "answers audio message i, and a response after the last audio message "
     "(the end signal's flush) is keyed by the last chunk. Taken from a "
     "riva-grpc receipt off the grid schedule with at most MAP_MAX_LANES "
@@ -160,6 +161,16 @@ def _failed(outcome: Mapping[str, Any]) -> bool:
         or outcome.get("error_code")
         or outcome.get("error_detail")
     )
+
+
+def _late(outcome: Mapping[str, Any], tick: float, delay: float) -> bool:
+    """Whether the last event came over the limit after the planned end."""
+    latency = outcome.get("final_latency_s")
+    sent = outcome.get("end_signal_scheduled_s")
+    if latency is None or sent is None:
+        return False
+    late = float(sent) + float(latency) - _end_due(outcome, tick, delay)
+    return late > TEXT_MATCH_LIMIT_S
 
 
 def final_latencies(
@@ -310,7 +321,7 @@ def window_health(
         if touches and not send_times:
             unplaced += 1
         if _in(_end_due(outcome, tick, delay), window):
-            if _failed(outcome):
+            if _failed(outcome) or _late(outcome, tick, delay):
                 failed += 1
             if int(extras.get("finals_before_end_signal") or 0) > 0:
                 premature += 1
@@ -503,8 +514,9 @@ def _binding(receipt: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "checkpoint_id": checkpoint.get("id"),
         "checkpoint_revision": checkpoint.get("revision"),
+        # The plugin build, declared alike on both routes with
+        # --engine-version; the frontend differs between routes by design.
         "engine_version": (recorded.get("engine") or {}).get("version"),
-        "server_version": recorded.get("server_version"),
         "precision": recorded.get("precision"),
         "chunk_ms": receipt["resolved_config"]["workload"]["chunk_ms"],
     }
@@ -515,22 +527,19 @@ def _check_binding(
 ) -> None:
     """Refuse a map from another manifest, checkpoint, build or chunking.
 
-    A field the map or the receipt does not record is not compared.
+    Every bound field must be equal, an unrecorded one included: a map
+    from a declared build does not serve a receipt that declares none.
     """
     if text_map.get("manifest_digest") != _manifest_digest(receipt):
         raise GridError("the text map comes from another manifest")
     have = _binding(receipt)
-    for key, value in (text_map.get("binding") or {}).items():
-        if (
-            value is not None
-            and have.get(key) is not None
-            and value != have[key]
-        ):
+    bound = text_map.get("binding") or {}
+    for key in have:
+        if bound.get(key) != have[key]:
             raise GridError(
-                f"the text map's {key} is {value}, the receipt's {have[key]}"
+                f"the text map's {key} is {bound.get(key)}, the receipt's "
+                f"{have[key]}"
             )
-    if (text_map.get("binding") or {}).get("chunk_ms") is None:
-        raise GridError("the text map does not record its chunk_ms")
 
 
 def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -562,6 +571,7 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             entries = []
             index = 0
+            longest = 0
             for at, text in zip(
                 outcome.get("text_event_times_s") or [],
                 outcome.get("text_event_texts") or [],
@@ -573,7 +583,12 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
                     index += 1
                 if index >= len(responses):
                     raise GridError(f"{name}: a text event is not a response")
-                entries.append([min(index, chunks - 1), text])
+                # An entry only where the normalized text lengthens: a
+                # change of case or punctuation, or a retraction, adds none.
+                normalized = normalize_text(text)
+                if len(normalized) > longest:
+                    longest = len(normalized)
+                    entries.append([min(index, chunks - 1), normalized])
                 index += 1
             clips[name] = entries
             finals[name] = outcome["transcript"]

@@ -71,7 +71,8 @@ and every session's trace.
 
 ## Text map
 
-The map gives, for each clip, the cumulative text after each chunk that lengthened it. It
+The map gives, for each clip, the normalized cumulative text after each chunk that made it
+longer than before; a change of case or punctuation, or a retraction, adds no entry. It
 comes only from Riva, where response *i* answers audio message *i*, from one pass of the
 600 clips at 32 sessions off the grid schedule:
 
@@ -82,7 +83,10 @@ asrbench text-map map-pass.json --out text-map.json
 
 `asrbench.grid.window_measures` refuses a receipt that is not on the grid schedule, so the
 map pass gives no window figure. The map belongs to one plugin build and serves both
-routes.
+routes. It records the manifest digest, checkpoint, `chunk_ms`, precision and the declared
+engine version, and `grid-measure` refuses a receipt that differs in any of them, an
+undeclared one included. Pass the same `--engine-version` (the plugin build) to the map
+pass and to every run on both routes.
 
 ## Measure
 
@@ -99,7 +103,9 @@ audio, failed sessions, finals before the end signal, and the mean and minimum o
 sessions. Each outcome records its planned first chunk and chunk count, so a session that
 failed keeps its due times. A window is void (`health.void`) when the lateness p99 is above
 5 ms or the offered load is below 98 %. It fails the pass rule's health item
-(`health.fail`) when a session failed or a final came before the end signal. Text is
+(`health.fail`) when a session failed, its last event came more than 10 s after its end
+signal was due, or a final came before the end signal. Only Riva can report an early final:
+on WebSocket the final is `transcription.done`, which follows the end signal. Text is
 compared after the measure's normalization: lower case, letters, digits and apostrophes
 only, single spaces. Per receipt it also gives
 `first_pass`: the pooled word error rate over each manifest row's first play, rows whose

@@ -63,6 +63,19 @@ struct State {
     /// The latest response's arrival.
     last_response_s: Option<f64>,
     finals_before_end_signal: u64,
+    /// The call's task while it runs, so that every exit, a runner
+    /// cancellation included, can abort it and wait until it is gone.
+    call: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Abort the call's task, if one is left, and wait until it has let go of
+/// the response stream.
+async fn join_call(state: &Arc<Mutex<State>>) {
+    let call = state.lock().unwrap().call.take();
+    if let Some(call) = call {
+        call.abort();
+        let _ = call.await;
+    }
 }
 
 /// The gRPC target: `host:port` gets `http://`, as `grpc.aio.insecure_channel`
@@ -145,12 +158,14 @@ pub async fn run(
         result = drive(&request, barrier, &state, &lines, release) => Ok(result),
         Some(reason) = stop.recv() => Err(reason),
     };
-    // `drive` is dropped: its request stream and response task are gone,
-    // which cancels the call (an RST_STREAM on the HTTP/2 connection).
+    // `drive` is dropped with its request stream; abort the response task
+    // and wait for it, which cancels the call (an RST_STREAM on the HTTP/2
+    // connection) before the outcome is published.
+    join_call(&state).await;
     let mut guard = state.lock().unwrap();
     let finals_before = guard.finals_before_end_signal;
     let outcome = &mut guard.outcome;
-    if outcome.end_signal_sent_s.is_some() {
+    if outcome.end_signal_sent_s.is_some() || finals_before > 0 {
         outcome
             .protocol_extras
             .insert("finals_before_end_signal".into(), json!(finals_before));
@@ -280,7 +295,7 @@ async fn drive(
     // headers and the receiver stamps every response as it arrives.
     let reader_state = state.clone();
     let (ended_tx, mut ended) = tokio::sync::watch::channel(false);
-    let mut call = tokio::spawn(async move {
+    let call = tokio::spawn(async move {
         let mut stream = match client.streaming_recognize(ReceiverStream::new(rx)).await {
             Ok(response) => response.into_inner(),
             Err(status) => {
@@ -301,13 +316,7 @@ async fn drive(
         }
         let _ = ended_tx.send(true);
     });
-    struct AbortOnDrop<'a>(&'a mut tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let call_guard = AbortOnDrop(&mut call);
+    state.lock().unwrap().call = Some(call);
 
     if barrier {
         let _ = lines.send(admitted(&request.label));
@@ -403,13 +412,11 @@ async fn drive(
         }
         // Cancel the call and wait until its reader has let go of the
         // stream before the outcome is published.
-        drop(call_guard);
-        call.abort();
-        let _ = call.await;
+        join_call(state).await;
         return Ok(());
     }
-    drop(call_guard);
-    let _ = call.await;
+    // The reader has ended; this only reaps its task.
+    join_call(state).await;
 
     let mut state = state.lock().unwrap();
     if let (Some(end), Some(last)) = (state.outcome.end_signal_scheduled_s, state.last_response_s) {
@@ -447,6 +454,12 @@ async fn drive(
 /// response's interims) changed.
 fn consume(state: &Arc<Mutex<State>>, response: &StreamingRecognizeResponse, now: f64) {
     let mut state = state.lock().unwrap();
+    // Response times stay strictly increasing, so a text event names its
+    // response by time alone.
+    let now = match state.last_response_s {
+        Some(last) if now <= last => last + 1e-9,
+        _ => now,
+    };
     state.last_response_s = Some(now);
     let any_final = response.results.iter().any(|r| r.is_final);
     let end_signal = state.outcome.end_signal_sent_s;

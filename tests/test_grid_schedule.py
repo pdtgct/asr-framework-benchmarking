@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -293,7 +294,7 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
     text_map = grid.text_map(map_receipt)
     (entries,) = text_map["clips"].values()
     # 0.4 s at 80 ms: five chunks; words on chunks 2 and 4, the final last.
-    assert entries == [[1, "w1 "], [3, "w1 w2 "], [4, "w1 w2 w3 "]]
+    assert entries == [[1, "w1"], [3, "w1 w2"], [4, "w1 w2 w3"]]
     with pytest.raises(grid.GridError, match="not on the grid"):
         grid.window_measures(map_receipt)
     with pytest.raises(grid.GridError, match="off the grid"):
@@ -460,3 +461,46 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     assert delays == [pytest.approx(0.03)] and accounting["unmatched"] == 0
     assert grid.final_latencies(clean, window) == [pytest.approx(0.02)]
     assert grid.normalize_text("Don't  stop, NOW!") == "don't stop now"
+    # A completed session whose last event came over 10 s late fails.
+    late = session(1, 1.60, True)
+    late["final_latency_s"] = 10.5
+    late_trial = {"grid": record, "outcomes": [late]}
+    assert grid.final_latencies(late_trial, window) == [math.inf]
+    assert grid.window_health(late_trial, window)["failed_sessions"] == 1
+
+
+def test_map_entries_follow_normalized_growth_and_bind_strictly() -> None:
+    from asrbench import grid
+
+    outcome = {
+        "clip_name": "c.wav",
+        "transcript": "The cat.",
+        "terminal_status": "completed",
+        "protocol_errors": [],
+        "chunk_send_times_s": [0.1, 0.2, 0.3, 0.4],
+        "response_receive_times_s": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "text_event_times_s": [1.0, 2.0, 3.0, 4.0, 5.0],
+        # Growth, a retraction, regrowth, then a case and punctuation change.
+        "text_event_texts": ["the", "the cat", "the", "the cat", "The cat."],
+    }
+    receipt = {
+        "run_id": "m",
+        "dataset": {},
+        "identity": {
+            "target": {"checkpoint": {"id": "ckpt", "revision": None}},
+            "recorded": {
+                "adapter": "riva-grpc/lane-engine",
+                "engine": {"version": "build-1"},
+                "precision": None,
+            },
+        },
+        "resolved_config": {"workload": {"lanes": 32, "chunk_ms": 160}},
+        "trials": [{"outcomes": [outcome]}],
+    }
+    built = grid.text_map(receipt)
+    assert built["clips"]["c.wav"] == [[0, "the"], [1, "the cat"]]
+    other = json.loads(json.dumps(receipt))
+    other["identity"]["recorded"]["engine"]["version"] = None
+    with pytest.raises(grid.GridError, match="engine_version"):
+        grid._check_binding(built, other)
+    grid._check_binding(built, receipt)
