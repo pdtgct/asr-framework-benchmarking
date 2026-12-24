@@ -125,6 +125,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     report_parser.add_argument("--out", type=Path)
 
+    grid_parser = sub.add_parser(
+        "grid-measure",
+        help="final latency, text delay and window health of grid receipts",
+    )
+    grid_parser.add_argument("receipts", nargs="+", type=Path)
+    grid_parser.add_argument("--map", type=Path, dest="text_map")
+    grid_parser.add_argument("--out", type=Path)
+
+    map_parser = sub.add_parser(
+        "text-map", help="build the text map from a riva-grpc map pass"
+    )
+    map_parser.add_argument("receipt", type=Path)
+    map_parser.add_argument("--out", type=Path, required=True)
+
+    repeat_parser = sub.add_parser(
+        "repeatability",
+        help="spread of one configuration's servers (one receipt each)",
+    )
+    repeat_parser.add_argument("receipts", nargs="+", type=Path)
+    repeat_parser.add_argument("--map", type=Path, dest="text_map")
+    repeat_parser.add_argument("--out", type=Path)
+
     _add_corpus_parsers(sub)
 
     args = parser.parse_args(argv)
@@ -162,6 +184,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _nvidia_table(args)
     if args.command == "corpus":
         return _corpus(args)
+    if args.command in ("grid-measure", "text-map", "repeatability"):
+        return _grid_command(args)
     raise ConfigError(f"unknown command {args.command}")
 
 
@@ -563,3 +587,45 @@ def _corpus(args: argparse.Namespace) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def _grid_command(args: argparse.Namespace) -> int:
+    from asrbench import grid
+
+    def load(path: Path) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return loaded
+
+    try:
+        if args.command == "text-map":
+            _write_json(args.out, grid.text_map(load(args.receipt)))
+            return 0
+        text_map = load(args.text_map) if args.text_map else None
+        per_receipt: list[dict[str, Any]] = [
+            {
+                "receipt": str(path),
+                "windows": grid.window_measures(load(path), text_map),
+            }
+            for path in args.receipts
+        ]
+        if args.command == "grid-measure":
+            result: Any = {
+                "measure_version": grid.GRID_MEASURE_VERSION,
+                "receipts": per_receipt,
+            }
+        else:
+            result = {
+                "measure_version": grid.GRID_MEASURE_VERSION,
+                "receipts": per_receipt,
+                "repeatability": grid.repeatability(
+                    [item["windows"] for item in per_receipt]
+                ),
+            }
+    except grid.GridError as error:
+        print(f"asrbench: {error}", file=sys.stderr)
+        return 2
+    text = json.dumps(result, indent=2, allow_nan=True) + "\n"
+    if args.out is not None:
+        args.out.write_text(text, encoding="utf-8")
+    sys.stdout.write(text)
+    return 0

@@ -240,7 +240,9 @@ class FakeRiva(riva_asr_pb2_grpc.RivaSpeechRecognitionServicer):  # type: ignore
         elif self.mode == "cadence-frontier":
             yield _frontier_response([(received_s, True, self.transcript)])
         elif self.mode == "growing":
-            audio_seen = [item for item in sequence if item[0] == "audio_content"]
+            audio_seen = [
+                item for item in sequence if item[0] == "audio_content"
+            ]
             yield _response(
                 "".join(f"w{n} " for n in range(1, len(audio_seen) // 2 + 2)),
                 final=True,

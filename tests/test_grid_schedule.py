@@ -15,7 +15,11 @@ pytest.importorskip("riva.client")
 
 from asrbench.adapters.lane_engine import LaneEngineAdapter  # noqa: E402
 from asrbench.config import ConfigError, resolve  # noqa: E402
-from asrbench.identity import FixedProbe, GitState, collect_hardware  # noqa: E402
+from asrbench.identity import (  # noqa: E402
+    FixedProbe,
+    GitState,
+    collect_hardware,
+)
 from asrbench.outcome import END_SIGNAL_CLOCK, SessionRequest  # noqa: E402
 from asrbench.runner import grid_phases, next_tick, run_benchmark  # noqa: E402
 from tests.realtime_fake import FakeRealtime  # noqa: E402
@@ -83,7 +87,9 @@ def test_riva_session_times_the_end_signal_and_text(tmp_path: Path) -> None:
     for index, value in enumerate(due):
         assert math.isclose(value, start + 0.16 * (index + 1), abs_tol=1e-6)
     assert outcome.end_signal_scheduled_s is not None
-    assert math.isclose(outcome.end_signal_scheduled_s, due[-1] + 0.16, abs_tol=1e-6)
+    assert math.isclose(
+        outcome.end_signal_scheduled_s, due[-1] + 0.16, abs_tol=1e-6
+    )
     assert outcome.final_latency_clock == END_SIGNAL_CLOCK
     assert outcome.final_latency_s is not None and outcome.final_latency_s >= 0
     assert outcome.protocol_extras["finals_before_end_signal"] == 0
@@ -118,7 +124,11 @@ def _grid_config(url: str, transport: str, options: dict[str, Any]) -> Any:
             ("target", "model"): "ok",
             ("target", "checkpoint_id"): "declared-weights",
             ("target", "transport_options"): options,
-            ("run", "pass_policy", "sustainability_policy"): "completion_fraction",
+            (
+                "run",
+                "pass_policy",
+                "sustainability_policy",
+            ): "completion_fraction",
         },
     )
 
@@ -182,13 +192,17 @@ def test_grid_schedule_on_realtime_ws(tmp_path: Path) -> None:
         fake = FakeRealtime()
         await fake.start()
         try:
-            return await _run(_grid_config(fake.url, "realtime-ws", options), tmp_path)
+            return await _run(
+                _grid_config(fake.url, "realtime-ws", options), tmp_path
+            )
         finally:
             await fake.stop()
 
     receipt = asyncio.run(main())
     _check_grid(receipt)
-    assert receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
+    assert (
+        receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
+    )
 
 
 @needs_engine
@@ -209,3 +223,119 @@ def test_aiohttp_refuses_the_grid(tmp_path: Path) -> None:
     config = _grid_config("ws://127.0.0.1:9/v1/realtime", "realtime-ws", {})
     with pytest.raises(ConfigError, match="does not send"):
         asyncio.run(_run(config, tmp_path))
+
+
+def _map_config(url: str, options: dict[str, Any]) -> Any:
+    return resolve(
+        env={},
+        overrides={
+            ("workload", "lanes"): 2,
+            ("workload", "population"): [{"lanes": 2}],
+            ("workload", "iterations"): 1,
+            ("workload", "warmup"): 0,
+            ("workload", "trials"): 1,
+            ("workload", "chunk_ms"): 80,
+            ("workload", "clip", "duration_s"): 0.4,
+            ("workload", "timeout_s"): 5.0,
+            ("workload", "end_signal_delay_ms"): 80,
+            ("target", "transport"): "riva-grpc",
+            ("target", "endpoint_url"): url,
+            ("target", "model"): "ok",
+            ("target", "checkpoint_id"): "declared-weights",
+            ("target", "transport_options"): options,
+            (
+                "run",
+                "pass_policy",
+                "sustainability_policy",
+            ): "completion_fraction",
+        },
+    )
+
+
+@needs_engine
+def test_map_then_measure_on_riva(tmp_path: Path) -> None:
+    from asrbench import grid
+
+    running = RunningFake(FakeRiva(mode="growing"))
+    options = {"client": "lane-engine", "lane_engine_bin": str(_BINARY)}
+    try:
+        map_receipt = asyncio.run(
+            _run(_map_config(running.endpoint, options), tmp_path)
+        )
+        loaded = asyncio.run(
+            _run(_grid_config(running.endpoint, "riva-grpc", options), tmp_path)
+        )
+    finally:
+        running.stop()
+    text_map = grid.text_map(map_receipt)
+    (entries,) = text_map["clips"].values()
+    # 0.4 s at 80 ms: five chunks; words on chunks 2 and 4, the final last.
+    assert entries == [[1, "w1 "], [3, "w1 w2 "], [4, "w1 w2 w3 "]]
+    with pytest.raises(grid.GridError, match="not on the grid"):
+        grid.window_measures(map_receipt)
+    with pytest.raises(grid.GridError, match="off the grid"):
+        grid.text_map(loaded)
+    windows = grid.window_measures(loaded, text_map)
+    assert len(windows) == 2
+    for window in windows:
+        assert window["finals"] > 0 and window["finals_missing"] == 0
+        assert window["text_entries"] > 0
+        assert window["text_unmatched"] == 0 and window["text_unsent"] == 0
+        assert 0 <= window["text_p99_s"] < 1.0
+        assert 0 <= window["final_p99_s"] < 1.0
+        health = window["health"]
+        assert health["offered_load"] == 1.0
+        assert health["late_restarts"] == 0
+        assert health["live_sessions_min"] >= 1
+
+
+def test_nearest_rank_sorts_inf_last() -> None:
+    from asrbench.grid import nearest_rank
+
+    values = [3.0, 1.0, math.inf, 2.0]
+    assert nearest_rank(values, 0.5) == 2.0
+    assert nearest_rank(values, 0.99) == math.inf
+    assert nearest_rank([], 0.5) is None
+
+
+def test_student_t_matches_tables() -> None:
+    from asrbench.grid import student_t_quantile
+
+    for df, want in ((1, 6.314), (6, 1.943), (14, 1.761), (30, 1.697)):
+        assert abs(student_t_quantile(0.95, df) - want) < 5e-4
+
+
+def test_repeatability_and_the_pass_rule() -> None:
+    from asrbench.grid import pass_rule, repeatability, servers_needed
+
+    def window(final: float, text: float) -> dict[str, float]:
+        return {
+            "final_p50_s": final,
+            "final_p99_s": final * 3,
+            "text_p50_s": text,
+            "text_p99_s": text * 3,
+        }
+
+    servers = [
+        [window(0.040, 0.060), window(0.041, 0.061)],
+        [window(0.042, 0.062), window(0.041, 0.060)],
+        [window(0.039, 0.059), window(0.040, 0.060)],
+        [window(0.041, 0.061), window(0.042, 0.062)],
+    ]
+    report = repeatability(servers)
+    assert report["repeatable"] is True
+    assert report["n"] == 4
+    final = report["figures"]["final_p50_s"]
+    assert final["median_window_difference"] < 0.05
+    # HC-62: s about 2 ms on a 41 ms p50 needs more than four servers per
+    # route for a 7 % bound at r = 1.10.
+    needed = servers_needed(0.002, 0.041, 1.10, 0.07)
+    assert needed is not None and needed > 4
+    same = pass_rule(
+        [0.041, 0.040, 0.042, 0.041], [0.041, 0.041, 0.040, 0.042], 1.10
+    )
+    assert same["passes"] is True
+    slower = pass_rule(
+        [0.050, 0.049, 0.051, 0.050], [0.041, 0.041, 0.040, 0.042], 1.10
+    )
+    assert slower["passes"] is False

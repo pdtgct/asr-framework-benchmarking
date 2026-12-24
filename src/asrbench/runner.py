@@ -768,8 +768,7 @@ def grid_phases(lanes: int, chunk_ms: int, seed: int | None) -> list[float]:
 
 
 def next_tick(grid_s: float, tick_s: float, at_s: float) -> float:
-    """Return the first tick ``grid_s + m * tick_s`` (whole ``m``) at or
-    after ``at_s``."""
+    """Return the first tick ``grid_s + m * tick_s`` at or after ``at_s``."""
     if at_s <= grid_s:
         return grid_s
     steps = math.ceil((at_s - grid_s) / tick_s - 1e-9)
@@ -787,7 +786,11 @@ async def _grid_phase(
     """Run one trial on the grid schedule (``GRID_SCHEDULE_DEFINITION``)."""
     workload = config.workload
     tick = workload.chunk_ms / 1000
-    seed = None if workload.phase_seed is None else workload.phase_seed + trial_index
+    seed = (
+        None
+        if workload.phase_seed is None
+        else workload.phase_seed + trial_index
+    )
     phases = grid_phases(len(assigned), workload.chunk_ms, seed)
     origin = time.monotonic() + GRID_LEAD_S
     ramp = workload.ramp_s or 0.0

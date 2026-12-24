@@ -203,14 +203,17 @@ def _bindings() -> tuple[Binding, ...]:
         ),
         (
             ("workload", "phase_seed"),
-            "grid schedule: seed of each lane's phase; null keeps lanes in phase",
+            "grid schedule: seed of lane phases; null keeps lanes in phase",
         ),
         (("workload", "ramp_s"), "grid schedule: seconds before the window"),
         (
             ("workload", "window_s"),
-            "grid schedule: seconds that count; setting it turns the schedule on",
+            "grid schedule: seconds that count; setting it turns the grid on",
         ),
-        (("workload", "tail_s"), "grid schedule: seconds of load after the window"),
+        (
+            ("workload", "tail_s"),
+            "grid schedule: seconds of load after the window",
+        ),
         (("workload", "iterations"), "measured iterations per lane"),
         (
             ("workload", "warmup"),
@@ -1075,11 +1078,16 @@ def _check_grid(workload: WorkloadSpec) -> None:
                 raise ConfigError(f"{name} needs window_s (the grid schedule)")
         return
     _require_finite("window_s", workload.window_s, positive=True)
-    if workload.restart_gap_ticks is None or workload.end_signal_delay_ms is None:
+    if (
+        workload.restart_gap_ticks is None
+        or workload.end_signal_delay_ms is None
+    ):
         raise ConfigError(
             "the grid schedule needs restart_gap_ticks and end_signal_delay_ms"
         )
-    _require_positive("restart_gap_ticks", workload.restart_gap_ticks, minimum=1)
+    _require_positive(
+        "restart_gap_ticks", workload.restart_gap_ticks, minimum=1
+    )
     for name in ("ramp_s", "tail_s"):
         value = getattr(workload, name)
         if value is not None:
