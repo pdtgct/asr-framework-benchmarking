@@ -280,6 +280,8 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
     with pytest.raises(grid.GridError, match="off the grid"):
         grid.text_map(loaded)
     windows = grid.window_measures(loaded, text_map)
+    with pytest.raises(grid.GridError, match="another manifest"):
+        grid.window_measures(loaded, {**text_map, "manifest_digest": "x"})
     assert len(windows) == 2
     for window in windows:
         assert window["finals"] > 0 and window["finals_missing"] == 0
@@ -293,7 +295,10 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
         assert health["live_sessions_min"] >= 1
     with pytest.raises(grid.GridError, match="manifest"):
         grid.first_pass_accuracy(loaded)
-    loaded["dataset"]["manifest"] = {"clips": [{"reference": "w1 w2 w3"}]}
+    (name,) = text_map["clips"]
+    loaded["dataset"]["manifest"] = {
+        "clips": [{"id": name.removesuffix(".wav"), "reference": "w1 w2 w3"}]
+    }
     accuracy = grid.first_pass_accuracy(loaded)
     assert accuracy["rows"] == accuracy["rows_in_manifest"]
     assert accuracy["missing"] == 0 and accuracy["wer"] == 0.0

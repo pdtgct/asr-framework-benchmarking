@@ -15,7 +15,7 @@
     "timeout_s": 30,
     "seed": 0,
     "language": "en-US",
-    "punctuation": false,
+    "punctuation": true,
     "diarization": false,
     "interim_results": true,
     "end_signal_delay_ms": 160,

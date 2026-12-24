@@ -64,7 +64,8 @@ FIRST_PASS_DEFINITION = (
     "Pooled word error rate, under the receipt's normalization policy, "
     "over the first play of each manifest row in the receipt (trials in "
     "order, then by session start). A row whose first play has no "
-    "transcript is counted in missing and not scored. A repeat is a later "
+    "transcript is counted in missing and not scored. A row is the "
+    "manifest clip a session played. A repeat is a later "
     "play of the same row; it differs when its transcript, normalized, is "
     "not the first play's, or when exactly one of the two is missing."
 )
@@ -328,9 +329,13 @@ def window_measures(
     """Return one record per trial (window) of a grid-schedule receipt.
 
     Raises:
-        GridError: The receipt is not on the grid schedule, or a clip is
-            missing from the map.
+        GridError: The receipt is not on the grid schedule, the map
+            comes from another manifest, or a clip is missing from the map.
     """
+    if text_map is not None and text_map.get("manifest_digest") != (
+        _manifest_digest(receipt)
+    ):
+        raise GridError("the text map comes from another manifest")
     records = []
     for trial in receipt["trials"]:
         grid = _grid(trial)
@@ -370,8 +375,8 @@ def first_pass_accuracy(receipt: Mapping[str, Any]) -> dict[str, Any]:
     manifest = receipt["dataset"].get("manifest")
     if manifest is None:
         raise GridError("first-pass accuracy needs a manifest receipt")
-    references = [clip["reference"] for clip in manifest["clips"]]
-    first: dict[int, list[str] | None] = {}
+    references = {clip["id"]: clip["reference"] for clip in manifest["clips"]}
+    first: dict[str, list[str] | None] = {}
     repeats = differing = 0
     for trial in receipt["trials"]:
         plays = sorted(
@@ -379,7 +384,7 @@ def first_pass_accuracy(receipt: Mapping[str, Any]) -> dict[str, Any]:
             key=lambda o: float(o.get("runner_started_s") or 0),
         )
         for outcome in plays:
-            row = int(outcome["entry_index"])
+            row = str(outcome["clip_name"]).removesuffix(".wav")
             text = outcome.get("transcript")
             tokens = None if text is None else normalize(text, policy)
             if row not in first:
@@ -408,6 +413,11 @@ def first_pass_accuracy(receipt: Mapping[str, Any]) -> dict[str, Any]:
         "repeats": repeats,
         "repeats_differing": differing,
     }
+
+
+def _manifest_digest(receipt: Mapping[str, Any]) -> str | None:
+    manifest = receipt["dataset"].get("manifest")
+    return None if manifest is None else manifest.get("digest")
 
 
 def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -453,6 +463,7 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "definition": TEXT_MAP_DEFINITION,
         "source_run_id": receipt.get("run_id"),
+        "manifest_digest": _manifest_digest(receipt),
         "build": receipt["identity"]["recorded"].get("transport_options"),
         "clips": clips,
         "finals": finals,

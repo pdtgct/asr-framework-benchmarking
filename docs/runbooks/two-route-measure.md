@@ -17,7 +17,10 @@ The end signal is `input_audio_buffer.commit` with `final: true` on WebSocket an
 client's half-close on Riva. On WebSocket the client sends `input_audio_buffer.commit` with
 `final: false` before the first chunk, which starts transcription. Riva requests interim
 results and carries no `endpointing_config`. Turn endpointing off on the server, and check
-`protocol_extras.finals_before_end_signal`, which must be 0.
+`protocol_extras.finals_before_end_signal`, which must be 0. Riva also requests automatic
+punctuation: without it the frontend strips punctuation and case from streamed text, and
+the WebSocket text no longer begins with the map's entries. A text map records its
+manifest's digest, and `grid-measure` refuses a map from another manifest.
 
 Both measures count from due times, not send times. The client records each chunk's due
 time (`chunk_scheduled_times_s`) and send time (`chunk_send_times_s`). Their difference is
