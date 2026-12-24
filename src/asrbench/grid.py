@@ -50,10 +50,15 @@ TEXT_DELAY_DEFINITION = (
     "cumulative text begins with the text map's entry for chunk i of that "
     "clip, both normalized: lower case, letters, digits and apostrophes "
     "only, single spaces. On realtime-ws a text event is each delta and "
-    "a transcription.done whose text differs from the deltas'. "
-    "An entry counts when its chunk was due in the window. An entry with "
-    "no such event within TEXT_MATCH_LIMIT_S of its chunk, or whose chunk "
-    "was not sent, counts as slower than every other."
+    "a transcription.done whose text differs from the deltas'. An entry "
+    "counts when its chunk was due in the window. Cases in order: a "
+    "session that failed, or a chunk it did not send, counts as slower "
+    "than every other; a matching event gives its delay, slower than "
+    "every other above TEXT_MATCH_LIMIT_S; an entry that no event of the "
+    "session matches differs: on riva-grpc it runs from the response to "
+    "its chunk to the first response whose normalized text is at least "
+    "as long as the entry's, else to the last event; on realtime-ws it "
+    "counts as faster than every other."
 )
 TEXT_MAP_DEFINITION = (
     "For each clip, the normalized cumulative text after each response "
@@ -80,7 +85,7 @@ FIRST_PASS_DEFINITION = (
 TEXT_MATCH_LIMIT_S = 10.0
 #: A window whose client timer lateness p99 is above this is void.
 LATENESS_P99_LIMIT_S = 0.005
-#: A window whose offered load is below this fraction is void.
+#: A window whose offered load is below this fraction fails.
 OFFERED_LOAD_MIN = 0.98
 #: The largest lane count a text map may come from.
 MAP_MAX_LANES = 32
@@ -206,22 +211,36 @@ def text_delays(
     window: tuple[float, float],
     text_map: Mapping[str, Any],
     tick: float,
-) -> tuple[list[float], dict[str, int]]:
+    transport: str = "riva-grpc",
+) -> tuple[list[float], dict[str, Any]]:
     """Return the window's text delays and their accounting.
+
+    The cases apply in order (``TEXT_DELAY_DEFINITION``): a failed
+    session, or a chunk it did not send, counts as ``inf``; a matching
+    event gives its delay, ``inf`` above :data:`TEXT_MATCH_LIMIT_S`; an
+    entry that no event of the session matches **differs**. On
+    ``riva-grpc`` a differing entry runs from the response to its chunk
+    to the first response whose normalized text is at least as long as
+    the entry's, else to the last event; on ``realtime-ws`` it counts as
+    faster than all others (``-inf``). The accounting also gives
+    ``strict``: the values with every differing entry counted as ``inf``.
 
     Raises:
         GridError: A played clip is not in the map.
     """
     clips: Mapping[str, Any] = text_map["clips"]
     values: list[float] = []
-    unmatched = 0
-    unsent = 0
+    strict: list[float] = []
+    failed = unsent = differing = late = 0
+    differing_sessions = 0
     for outcome in trial["outcomes"]:
         name = outcome["clip_name"]
         if name not in clips:
             raise GridError(f"clip {name} is not in the text map")
         first, chunks = _planned(outcome)
         sent = len(outcome.get("chunk_send_times_s") or [])
+        responses = outcome.get("response_receive_times_s") or []
+        session_failed = _failed(outcome)
         events = list(
             zip(
                 outcome.get("text_event_times_s") or [],
@@ -232,13 +251,18 @@ def text_delays(
                 strict=True,
             )
         )
+        session_differs = False
         for chunk, text in clips[name]:
             due = first + min(int(chunk), chunks - 1) * tick
             if not _in(due, window):
                 continue
-            if chunk >= sent:
-                unsent += 1
+            if session_failed or chunk >= sent:
+                if chunk >= sent:
+                    unsent += 1
+                else:
+                    failed += 1
                 values.append(math.inf)
+                strict.append(math.inf)
                 continue
             wanted = normalize_text(text)
             found = next(
@@ -249,12 +273,41 @@ def text_delays(
                 ),
                 None,
             )
-            if found is None or found - due > TEXT_MATCH_LIMIT_S:
-                unmatched += 1
-                values.append(math.inf)
-            else:
-                values.append(found - due)
-    return values, {"unmatched": unmatched, "unsent": unsent}
+            if found is not None:
+                delay = found - due
+                if delay > TEXT_MATCH_LIMIT_S:
+                    late += 1
+                    delay = math.inf
+                values.append(delay)
+                strict.append(delay)
+                continue
+            differing += 1
+            session_differs = True
+            strict.append(math.inf)
+            if transport != "riva-grpc":
+                values.append(-math.inf)
+                continue
+            start = responses[chunk] if chunk < len(responses) else due
+            reached = next(
+                (
+                    at
+                    for at, have in events
+                    if at >= start and len(have) >= len(wanted)
+                ),
+                None,
+            )
+            if reached is None and events:
+                reached = events[-1][0]
+            values.append(math.inf if reached is None else reached - due)
+        differing_sessions += session_differs
+    return values, {
+        "failed": failed,
+        "unsent": unsent,
+        "late": late,
+        "differing": differing,
+        "differing_sessions": differing_sessions,
+        "strict": strict,
+    }
 
 
 def _scheduled_chunks(
@@ -342,14 +395,21 @@ def window_health(
         "premature_finals": premature,
         "live_sessions_mean": live[0],
         "live_sessions_min": live[1],
-        "void": _void(p99, offered),
-        "fail": _fail(failed, premature),
+        "void": _void(p99),
+        "fail": _fail(failed, premature, offered),
     }
 
 
-def _fail(failed: int, premature: int) -> list[str]:
-    """Pass-rule item 4: every session ends cleanly within 10 s."""
+def _fail(failed: int, premature: int, offered: float | None) -> list[str]:
+    """Return why a window fails, if it does.
+
+    Offered load below 98 % (the measure's Load), or pass-rule item 4:
+    every session ends cleanly within 10 s, with no final before the end
+    signal.
+    """
     reasons = []
+    if offered is None or offered < OFFERED_LOAD_MIN:
+        reasons.append("offered_load")
     if failed:
         reasons.append("failed_sessions")
     if premature:
@@ -357,13 +417,11 @@ def _fail(failed: int, premature: int) -> list[str]:
     return reasons
 
 
-def _void(p99: float | None, offered: float | None) -> list[str]:
-    reasons = []
+def _void(p99: float | None) -> list[str]:
+    """Only the client's timer voids a window."""
     if p99 is None or p99 > LATENESS_P99_LIMIT_S:
-        reasons.append("lateness_p99")
-    if offered is None or offered < OFFERED_LOAD_MIN:
-        reasons.append("offered_load")
-    return reasons
+        return ["lateness_p99"]
+    return []
 
 
 def _next_tick(grid_s: float, tick_s: float, at_s: float) -> float:
@@ -422,6 +480,8 @@ def window_measures(
     """
     if text_map is not None:
         _check_binding(text_map, receipt)
+    adapter = str(receipt["identity"]["recorded"].get("adapter", ""))
+    transport = adapter.split("/", 1)[0]
     records = []
     for trial in receipt["trials"]:
         grid = _grid(trial)
@@ -438,15 +498,21 @@ def window_measures(
         }
         if text_map is not None:
             delays, accounting = text_delays(
-                trial, window, text_map, float(grid["tick_s"])
+                trial, window, text_map, float(grid["tick_s"]), transport
             )
+            strict = accounting.pop("strict")
             record.update(
                 {
                     "text_entries": len(delays),
-                    "text_unmatched": accounting["unmatched"],
+                    "text_failed": accounting["failed"],
                     "text_unsent": accounting["unsent"],
+                    "text_late": accounting["late"],
+                    "text_differing": accounting["differing"],
+                    "text_differing_sessions": accounting["differing_sessions"],
                     "text_p50_s": nearest_rank(delays, 0.50),
                     "text_p99_s": nearest_rank(delays, 0.99),
+                    # Differing entries counted as slowest; reported only.
+                    "text_p99_strict_s": nearest_rank(strict, 0.99),
                 }
             )
         records.append(record)

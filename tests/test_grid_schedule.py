@@ -306,7 +306,8 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
     for window in windows:
         assert window["finals"] > 0 and window["finals_missing"] == 0
         assert window["text_entries"] > 0
-        assert window["text_unmatched"] == 0 and window["text_unsent"] == 0
+        assert window["text_differing"] == 0 and window["text_unsent"] == 0
+        assert window["text_p99_strict_s"] == window["text_p99_s"]
         assert 0 <= window["text_p99_s"] < 1.0
         assert 0 <= window["final_p99_s"] < 1.0
         health = window["health"]
@@ -381,7 +382,7 @@ def test_repeatability_and_the_pass_rule() -> None:
     void = [list(server) for server in servers]
     void[1][1] = {
         **void[1][1],
-        "health": {"void": ["offered_load"], "fail": []},
+        "health": {"void": ["lateness_p99"], "fail": []},
     }
     report = repeatability(void)
     assert report["repeatable"] is None and report["invalid_windows"]
@@ -453,12 +454,30 @@ def test_failed_and_missing_sessions_count_against_the_window() -> None:
     )
     # A lane that stalled and never started the session loses it as well.
     stalled = {"grid": record, "outcomes": [session(0, 0.16, True)]}
-    assert grid.window_health(stalled, window)["offered_load"] == 0.0
+    stalled_health = grid.window_health(stalled, window)
+    assert stalled_health["offered_load"] == 0.0
+    # Low offered load fails the window; it does not void it.
+    assert "offered_load" in stalled_health["fail"]
+    assert "offered_load" not in stalled_health["void"]
     # Text matches under the measure's normalization.
     clean = {"grid": record, "outcomes": [session(1, 1.60, True)]}
     text_map = {"clips": {"c.wav": [[4, "the CAT"]]}}
     delays, accounting = grid.text_delays(clean, window, text_map, tick)
-    assert delays == [pytest.approx(0.03)] and accounting["unmatched"] == 0
+    assert delays == [pytest.approx(0.03)] and accounting["differing"] == 0
+    # Text that differs from the map: on Riva the delay runs to the first
+    # response at least as long as the entry; on WebSocket it counts as
+    # faster than all others; strict counts it as slowest.
+    other = {"clips": {"c.wav": [[4, "the dog"]]}}
+    riva = session(1, 1.60, True)
+    riva["response_receive_times_s"] = [1.61, 1.77, 1.93, 2.09, 2.25]
+    riva["text_event_times_s"] = [2.0, 2.27]
+    riva["text_event_texts"] = ["the", "the cat"]
+    riva_trial = {"grid": record, "outcomes": [riva]}
+    delays, accounting = grid.text_delays(riva_trial, window, other, tick)
+    assert delays == [pytest.approx(2.27 - 2.24)]
+    assert accounting["differing"] == 1 and accounting["strict"] == [math.inf]
+    delays, _ = grid.text_delays(riva_trial, window, other, tick, "realtime-ws")
+    assert delays == [-math.inf]
     assert grid.final_latencies(clean, window) == [pytest.approx(0.02)]
     assert grid.normalize_text("Don't  stop, NOW!") == "don't stop now"
     # A completed session whose last event came over 10 s late fails.
