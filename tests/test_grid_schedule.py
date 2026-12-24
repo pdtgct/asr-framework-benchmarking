@@ -203,6 +203,10 @@ def test_grid_schedule_on_realtime_ws(tmp_path: Path) -> None:
     assert (
         receipt["identity"]["recorded"]["adapter"] == "realtime-ws/lane-engine"
     )
+    # The console's finalization uses the end-signal clock it names.
+    finalization = receipt["trials"][0]["reduction"]["finalization_s"]
+    assert finalization["clock"] == END_SIGNAL_CLOCK
+    assert finalization["p99"] < 0.15
 
 
 @needs_engine

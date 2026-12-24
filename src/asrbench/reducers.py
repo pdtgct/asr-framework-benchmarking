@@ -547,8 +547,15 @@ def _finalization_seconds(outcome: SessionOutcome) -> float | None:
     """Return t_f minus t_last when both stamps exist.
 
     The legacy ``final_latency_s`` is the fallback. A negative value is
-    kept: the final arrived before the last audio sample.
+    kept: the final arrived before the last audio sample. A session with a
+    delayed end signal reports ``final_latency_s`` on the end-signal clock,
+    which its ``final_latency_clock`` names, so that value is used as is.
     """
+    if (
+        outcome.end_signal_scheduled_s is not None
+        and outcome.final_latency_s is not None
+    ):
+        return float(outcome.final_latency_s)
     last = outcome.last_audio_sent_s
     final = outcome.final_received_s
     if last is not None and final is not None:
