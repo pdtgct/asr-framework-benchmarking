@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// 2 adds `session_ack` and `session_ack_grace_s` to `session`: an engine
-/// that speaks 1 would ignore them.
-pub const PROTOCOL: u32 = 2;
+/// that speaks 1 would ignore them. 3 adds `transport`, `end_signal_delay_ms`,
+/// `stream_start_s`, the Riva request fields, the scheduled times and the
+/// text-event trace.
+pub const PROTOCOL: u32 = 3;
 
 /// Clock constants, verbatim from `asrbench.outcome`.
 pub const NATIVE_LATENCY_CLOCK: &str =
@@ -16,6 +18,10 @@ pub const RESPONSE_LATENCY_CLOCK: &str =
     "client_monotonic/latest_audio_append_to_nonempty_transcription_delta";
 pub const FINALIZATION_CLOCK: &str =
     "client_monotonic/last_audio_sample_sent_to_final_result_received";
+/// `asrbench.outcome.END_SIGNAL_CLOCK`: from the end signal
+/// (`input_audio_buffer.commit {final: true}`, or the gRPC half-close) to the
+/// last transcript event (`transcription.done`, or the stream's last response).
+pub const END_SIGNAL_CLOCK: &str = "client_monotonic/end_signal_sent_to_last_transcript_event";
 /// `asrbench.definitions.RIVA_PACING_SCHEDULE`: the schedule name the
 /// engine writes under `protocol_extras.pacing_schedule`.
 pub const PACING_SCHEDULE: &str = "absolute_from_stream_start";
@@ -43,6 +49,32 @@ pub struct SessionRequest {
     pub session_ack: String,
     #[serde(default = "ack_grace")]
     pub session_ack_grace_s: f64,
+    /// `realtime-ws` or `riva-grpc`.
+    #[serde(default = "realtime_ws")]
+    pub transport: String,
+    /// When set, the end signal goes this long after the last chunk's send,
+    /// and the final latency is on [`END_SIGNAL_CLOCK`].
+    #[serde(default)]
+    pub end_signal_delay_ms: Option<u32>,
+    /// When set, the scheduled stream start on the client clock: chunk `i`
+    /// is due at `stream_start_s + i * chunk_ms` plus its own duration. The
+    /// runner places it on the lane's grid of ticks.
+    #[serde(default)]
+    pub stream_start_s: Option<f64>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "yes")]
+    pub interim_results: bool,
+    #[serde(default)]
+    pub punctuation: bool,
+}
+
+fn realtime_ws() -> String {
+    "realtime-ws".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn ack_updated() -> String {
@@ -69,7 +101,7 @@ pub enum Inbound {
         protocol: u32,
     },
     Session {
-        request: SessionRequest,
+        request: Box<SessionRequest>,
         #[serde(default)]
         barrier: bool,
     },
@@ -126,6 +158,14 @@ pub struct SessionOutcome {
     pub response_receive_times_s: Option<Vec<f64>>,
     pub response_final_flags: Option<Vec<bool>>,
     pub audio_clock_origin_s: Option<f64>,
+    pub end_signal_sent_s: Option<f64>,
+    /// When each chunk and the end signal were due. Delays count from these.
+    pub chunk_scheduled_times_s: Option<Vec<f64>>,
+    pub end_signal_scheduled_s: Option<f64>,
+    /// Arrival of each event after which the stream's cumulative text is
+    /// longer, and that cumulative text.
+    pub text_event_times_s: Option<Vec<f64>>,
+    pub text_event_texts: Option<Vec<String>>,
 }
 
 impl SessionOutcome {

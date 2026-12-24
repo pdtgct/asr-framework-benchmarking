@@ -160,6 +160,21 @@ class WorkloadSpec:
     correctness_streams: tuple[int, ...] = ()
     #: Published performance grid. Recorded, not executed, and not identity.
     performance_streams: tuple[int, ...] = ()
+    #: When set, the end signal is due this long after the last chunk was
+    #: due, and the final latency is on ``END_SIGNAL_CLOCK``.
+    end_signal_delay_ms: int | None = None
+    #: The grid schedule (``GRID_SCHEDULE_DEFINITION``), on when
+    #: ``window_s`` is set: each lane sends on its own grid of
+    #: ``chunk_ms`` ticks, offset by a phase drawn from ``phase_seed`` plus
+    #: the trial index (all lanes in phase when ``phase_seed`` is null);
+    #: a lane's next session sends its first chunk ``restart_gap_ticks``
+    #: ticks after the end signal; sessions start until the ramp, the
+    #: window and the tail have passed.
+    restart_gap_ticks: int | None = None
+    phase_seed: int | None = None
+    ramp_s: float | None = None
+    window_s: float | None = None
+    tail_s: float | None = None
 
 
 def _default_transport_options() -> Mapping[str, Any]:

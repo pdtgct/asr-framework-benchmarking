@@ -25,6 +25,7 @@ an exception that fails the process.
 from __future__ import annotations
 
 import asyncio
+import math
 import tempfile
 import time
 import uuid
@@ -246,6 +247,10 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
             f"realtime-ws client {client!r} is not aiohttp or lane-engine"
         )
     if target.transport == "riva-grpc":
+        if target.transport_options.get("client") == "lane-engine":
+            from asrbench.adapters.lane_engine import LaneEngineAdapter
+
+            return LaneEngineAdapter.from_target(target)
         from asrbench.adapters.riva_grpc import RivaGrpcAdapter
 
         return RivaGrpcAdapter.from_target(target)
@@ -414,21 +419,31 @@ async def run_benchmark(
                 barrier=None,
                 stamp=real_clock,
             )
-            barrier = CohortBarrier(
-                len(assigned), timeout_s=config.workload.timeout_s
-            )
+            grid: dict[str, Any] | None = None
             span_start = chosen_clock.monotonic()
-            measured_groups = await _phase(
-                config,
-                chosen,
-                assigned,
-                trial_index=trial_index,
-                phase="measured",
-                count=config.workload.iterations,
-                plays=plays,
-                barrier=barrier,
-                stamp=real_clock,
-            )
+            if config.workload.window_s is not None:
+                measured_groups, grid = await _grid_phase(
+                    config,
+                    chosen,
+                    assigned,
+                    trial_index=trial_index,
+                    plays=plays,
+                )
+            else:
+                barrier = CohortBarrier(
+                    len(assigned), timeout_s=config.workload.timeout_s
+                )
+                measured_groups = await _phase(
+                    config,
+                    chosen,
+                    assigned,
+                    trial_index=trial_index,
+                    phase="measured",
+                    count=config.workload.iterations,
+                    plays=plays,
+                    barrier=barrier,
+                    stamp=real_clock,
+                )
             span_end = chosen_clock.monotonic()
             warmup = [item for group in warmup_groups for item in group]
             measured = [item for group in measured_groups for item in group]
@@ -442,6 +457,7 @@ async def run_benchmark(
                     "span_end_s": span_end if real_clock else None,
                     "outcomes": measured,
                     "warmup_outcomes": warmup,
+                    "grid": grid,
                 }
             )
     finally:
@@ -534,6 +550,8 @@ def _load_corpus(config: ResolvedConfig) -> Manifest | None:
 
 
 _OPTION_NAMES = (
+    "end_signal_delay_ms",
+    "window_s",
     "language",
     "punctuation",
     "diarization",
@@ -669,6 +687,7 @@ async def _session(
     sample_rate: int,
     barrier: CohortBarrier | None,
     stamp: bool,
+    stream_start_s: float | None = None,
 ) -> SessionOutcome:
     kind = "w" if phase == "warmup" else "i"
     request = SessionRequest(
@@ -690,6 +709,8 @@ async def _session(
         lookahead_frames=entry.lookahead_frames,
         workload_mode=config.workload.mode,
         sample_rate_hertz=sample_rate,
+        end_signal_delay_ms=config.workload.end_signal_delay_ms,
+        stream_start_s=stream_start_s,
     )
     guard = hang_guard_s(
         config.workload.timeout_s,
@@ -697,6 +718,11 @@ async def _session(
         pacing=config.workload.pacing,
         handshake_s=_handshake_s(config.target),
     )
+    if stream_start_s is not None:
+        # The session waits for its scheduled start.
+        guard += max(0.0, stream_start_s - time.monotonic())
+    if config.workload.end_signal_delay_ms is not None:
+        guard += config.workload.end_signal_delay_ms / 1000
     # Session interval for achieved concurrency, on the clock adapters
     # stamp outcomes with.
     started = time.monotonic()
@@ -720,6 +746,131 @@ async def _session(
         outcome.runner_ended_s = ended
     _record_entry(outcome, population_index, entry)
     return outcome
+
+
+#: Seconds from the trial's start to the start of every lane's grid, so the
+#: first sessions can connect before their first chunk is due.
+GRID_LEAD_S = 1.0
+
+
+def grid_phases(lanes: int, chunk_ms: int, seed: int | None) -> list[float]:
+    """Return each lane's phase in seconds, in ``[0, chunk_ms)``.
+
+    ``None`` keeps every lane in phase. The draw uses its own
+    :class:`random.Random`, so it depends only on the seed.
+    """
+    if seed is None:
+        return [0.0] * lanes
+    import random
+
+    draw = random.Random(seed)
+    return [draw.random() * chunk_ms / 1000 for _ in range(lanes)]
+
+
+def next_tick(grid_s: float, tick_s: float, at_s: float) -> float:
+    """Return the first tick ``grid_s + m * tick_s`` (whole ``m``) at or
+    after ``at_s``."""
+    if at_s <= grid_s:
+        return grid_s
+    steps = math.ceil((at_s - grid_s) / tick_s - 1e-9)
+    return grid_s + steps * tick_s
+
+
+async def _grid_phase(
+    config: ResolvedConfig,
+    adapter: TransportAdapter,
+    assigned: list[tuple[int, PopulationEntry]],
+    *,
+    trial_index: int,
+    plays: list[tuple[Path, float, int]],
+) -> tuple[list[list[SessionOutcome]], dict[str, Any]]:
+    """Run one trial on the grid schedule (``GRID_SCHEDULE_DEFINITION``)."""
+    workload = config.workload
+    tick = workload.chunk_ms / 1000
+    seed = None if workload.phase_seed is None else workload.phase_seed + trial_index
+    phases = grid_phases(len(assigned), workload.chunk_ms, seed)
+    origin = time.monotonic() + GRID_LEAD_S
+    ramp = workload.ramp_s or 0.0
+    assert workload.window_s is not None
+    window_start = origin + ramp
+    window_end = window_start + workload.window_s
+    deadline = window_end + (workload.tail_s or 0.0)
+    gap = workload.restart_gap_ticks or 0
+    delay = (workload.end_signal_delay_ms or 0) / 1000
+    late: list[int] = [0] * len(assigned)
+
+    async def lane_sessions(
+        lane: int, index: int, entry: PopulationEntry
+    ) -> list[SessionOutcome]:
+        grid = origin + phases[lane]
+        first_due = grid + tick
+        outcomes: list[SessionOutcome] = []
+        iteration = 0
+        restart_late = False
+        while first_due <= deadline:
+            wav_path, audio_s, rate = plays[
+                assign_clip(
+                    lane=lane,
+                    iteration=iteration,
+                    lanes=len(assigned),
+                    clip_count=len(plays),
+                )
+            ]
+            outcome = await _session(
+                config,
+                adapter,
+                entry,
+                population_index=index,
+                trial_index=trial_index,
+                lane=lane,
+                phase="measured",
+                iteration=iteration,
+                audio_s=audio_s,
+                wav_path=wav_path,
+                sample_rate=rate,
+                barrier=None,
+                stamp=True,
+                stream_start_s=first_due - tick,
+            )
+            outcome.protocol_extras["late_restart"] = restart_late
+            outcomes.append(outcome)
+            end_due = outcome.end_signal_scheduled_s
+            if end_due is None:
+                # No end signal was due (a failed session): restart from
+                # the end of its audio as scheduled.
+                end_due = first_due - tick + audio_s + delay
+            planned = next_tick(grid, tick, end_due + gap * tick)
+            returned = outcome.runner_ended_s or time.monotonic()
+            restart_late = returned > planned - tick
+            if restart_late:
+                late[lane] += 1
+                planned = next_tick(grid, tick, returned + tick)
+            first_due = planned
+            iteration += 1
+        return outcomes
+
+    groups = list(
+        await asyncio.gather(
+            *(
+                lane_sessions(lane, index, entry)
+                for lane, (index, entry) in enumerate(assigned)
+            )
+        )
+    )
+    record = {
+        "definition_version": 1,
+        "origin_s": origin,
+        "lane_phases_s": phases,
+        "phase_seed": seed,
+        "window_start_s": window_start,
+        "window_end_s": window_end,
+        "deadline_s": deadline,
+        "tick_s": tick,
+        "restart_gap_ticks": gap,
+        "end_signal_delay_ms": workload.end_signal_delay_ms,
+        "late_restarts": sum(late),
+    }
+    return groups, record
 
 
 def _failed(

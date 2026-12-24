@@ -31,7 +31,7 @@ from asrbench.spec import TargetSpec
 #: Protocol version this adapter speaks. 2 adds ``session_ack`` and
 #: ``session_ack_grace_s`` to ``session``; an engine that speaks 1 would
 #: ignore them, so the hello refuses it.
-PROTOCOL = 2
+PROTOCOL = 3
 #: The clock the engine must read: the one ``time.monotonic`` reads.
 EXPECTED_CLOCK = {
     "darwin": "CLOCK_UPTIME_RAW",
@@ -58,8 +58,11 @@ class LaneEngineAdapter:
 
     name = "realtime-ws/lane-engine"
     #: Same contract as :class:`RealtimeWebSocketAdapter`: the dialect has
-    #: no field that declares the rate, so only 16 kHz is sent.
-    supported_workload_options: frozenset[str] = frozenset()
+    #: no field that declares the rate, so only 16 kHz is sent. The grid
+    #: schedule's options are sent by the engine on both transports.
+    supported_workload_options: frozenset[str] = frozenset(
+        {"end_signal_delay_ms", "window_s"}
+    )
     supported_sample_rates = frozenset({16_000})
 
     def __init__(
@@ -68,12 +71,31 @@ class LaneEngineAdapter:
         *,
         session_ack: str = "updated",
         session_ack_grace_s: float = DEFAULT_SESSION_ACK_GRACE_S,
+        transport: str = "realtime-ws",
     ) -> None:
         """Store the engine path; :meth:`start` launches it.
 
         ``session_ack`` and ``session_ack_grace_s`` travel with every
-        session, as the aiohttp client applies them.
+        session, as the aiohttp client applies them. ``transport`` is
+        ``realtime-ws`` or ``riva-grpc``; the engine runs both on one
+        schedule and one clock.
         """
+        if transport not in ("realtime-ws", "riva-grpc"):
+            raise ConfigError(f"lane engine has no transport {transport!r}")
+        self._transport = transport
+        self.name = f"{transport}/lane-engine"
+        if transport == "riva-grpc":
+            # The engine sends these Riva fields; the rate is declared.
+            self.supported_workload_options = frozenset(
+                {
+                    "end_signal_delay_ms",
+                    "window_s",
+                    "language",
+                    "punctuation",
+                    "interim_results",
+                }
+            )
+            self.supported_sample_rates = frozenset({8_000, 16_000})
         self._binary = binary
         self._session_ack = session_ack
         self._session_ack_grace_s = session_ack_grace_s
@@ -113,7 +135,12 @@ class LaneEngineAdapter:
                 "name it in transport_options.lane_engine_bin"
             )
         ack, grace = session_ack_options(target.transport_options)
-        return cls(found, session_ack=ack, session_ack_grace_s=grace)
+        return cls(
+            found,
+            session_ack=ack,
+            session_ack_grace_s=grace,
+            transport=target.transport,
+        )
 
     async def start(self) -> None:
         """Launch the engine and check its protocol and clock.
@@ -208,6 +235,7 @@ class LaneEngineAdapter:
         payload["clip_path"] = str(request.clip_path)
         payload["session_ack"] = self._session_ack
         payload["session_ack_grace_s"] = self._session_ack_grace_s
+        payload["transport"] = self._transport
         # Set as soon as the session line is in the pipe's buffer, before
         # ``drain``: from then on the engine will open the session.
         written: list[bool] = []

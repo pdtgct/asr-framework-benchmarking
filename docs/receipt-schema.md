@@ -3,7 +3,7 @@
 Generated from `asrbench.schema_doc`. Do not edit by hand.
 Regenerate with `uv run python -m asrbench.schema_doc`.
 
-Schema version: `asrbench-receipt/7`
+Schema version: `asrbench-receipt/8`
 
 Clock and definition strings below are the constants the receipt
 writes. Where `docs/metrics.md` and a constant disagree, the
@@ -147,6 +147,7 @@ compared and reported; a mismatch does not refuse:
 | `GOODPUT_DEFINITION` | Measured sessions that simultaneously were admitted, produced a first partial, met the named latency SLO on that session's own samples, completed, and — when a reference was declared — scored within the accuracy tolerance, divided by the measured cell wall span in seconds. Not computed while the sustainability policy is unevaluable, so a missing steady interval cannot become a goodput. |
 | `GPU_IDENTITY_CLIENT_PROBE` | client_probe |
 | `GPU_IDENTITY_SERVER_DECLARED` | server_declared |
+| `GRID_SCHEDULE_DEFINITION` | Lane engine only. Each lane has a grid of ticks chunk_ms apart, starting one second after the trial starts plus the lane's phase: a draw from [0, chunk_ms) seeded by phase_seed plus the trial index, or 0 for every lane when phase_seed is null. A session's chunk i is due at its stream start plus i times chunk_ms plus the duration of chunk i, so full chunks are due on ticks; the end signal is due end_signal_delay_ms after the last chunk was due. The next session of the lane is due to send its first chunk on the first tick at least restart_gap_ticks ticks after the end signal was due. If the previous session's adapter call has not returned by one tick before that, the lane waits for it and the first chunk goes on the first tick at least one tick after it returned: a late restart, counted on the session that follows. Lane k plays clips k, k plus lanes, and so on. A lane starts no session whose first chunk would be due after ramp_s plus window_s plus tail_s from the grid's start. Delays count from when the chunk or end signal was due; the window [ramp_s, ramp_s plus window_s) from the grid's start counts a final by its end signal's due time and a text by its chunk's due time. |
 | `HARDWARE_IDENTITY_DEFINITION` | The hard hardware identity is gpu_name, gpu_count, gpu_memory_mib, and gpu_identity_source. Those GPU fields are the server declaration when the target spec carries one, otherwise the client nvidia-smi probe, and gpu_identity_source says which. Driver version, client CPU, host, and probe status are warn-only and are not this identity. The run does not require a GPU. |
 | `HARDWARE_PROBE_NVIDIA_SMI` | nvidia-smi |
 | `INTERIM_CADENCE_CLOCK` | client_monotonic/inter_interim_arrival_interval |
@@ -220,7 +221,7 @@ compared and reported; a mismatch does not refuse:
 | `RTFX_VALIDITY_UNPACED` | unpaced |
 | `RTFX_VALIDITY_UNQUALIFIED` | pacing_fidelity_unavailable |
 | `RUNNER_HANG_GUARD_DEFINITION` | The runner hang guard waits the handshake bound, plus one timeout_s for the cohort barrier, plus one timeout_s for the final, plus the clip duration when pacing, plus 0.25 seconds. The handshake bound is timeout_s, or the larger of timeout_s and session_ack_grace_s when realtime-ws runs with session_ack none. realtime-ws may spend the handshake bound waiting for session.updated or a rejection and timeout_s again waiting for the final, and a peer may spend timeout_s at the barrier on the slowest handshake. The adapter owns each timeout_s and may return a partial outcome. The guard replaces the outcome only when the adapter does not return. |
-| `SCHEMA_VERSION` | asrbench-receipt/7 |
+| `SCHEMA_VERSION` | asrbench-receipt/8 |
 | `SDI_DEFINITION` | Alignment substitutions, deletions, and insertions counted separately from deletions_from_missing_transcript. The backtrace is deterministic: on a cost tie it prefers a substitution, then a deletion, then an insertion. |
 | `SERVER_AUDIO_RTFX_CLOCK` | client_monotonic/benchmark_wall_span |
 | `SERVER_AUDIO_RTFX_DEFINITION` | Offline only. Sum over completed requests of the server's audio_processed on the last result of each response, divided by the benchmark wall span: riva_asr_client's throughput numerator. gap_vs_clip is server audio over completed clip audio minus one. mismatch is true when the absolute gap exceeds SERVER_AUDIO_RTFX_MISMATCH_TOLERANCE, meaning the server counted a different amount of audio than the clip holds. Unavailable when a completed request carried no audio_processed. Not applicable in streaming mode. |
@@ -308,6 +309,12 @@ object is named once and then cited by path.
     - `iterations_per_stream`: null
     - `correctness_streams`: list
     - `performance_streams`: list
+    - `end_signal_delay_ms`: null
+    - `restart_gap_ticks`: null
+    - `phase_seed`: null
+    - `ramp_s`: null
+    - `window_s`: null
+    - `tail_s`: null
   - `target`: object
     - `endpoint_url`: string
     - `transport`: string
@@ -516,6 +523,11 @@ object is named once and then cited by path.
         - `audio_clock_origin_s`: null
         - `runner_started_s`: null
         - `runner_ended_s`: null
+        - `chunk_scheduled_times_s`: null
+        - `end_signal_scheduled_s`: null
+        - `end_signal_sent_s`: null
+        - `text_event_times_s`: null
+        - `text_event_texts`: null
     - `warmup_outcomes`: list[object] (same item shape as outcomes)
     - `reduction`: object
       - `counts`: object

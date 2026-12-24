@@ -34,6 +34,12 @@ RESPONSE_LATENCY_CLOCK = (
 FINALIZATION_CLOCK = (
     "client_monotonic/last_audio_sample_sent_to_final_result_received"
 )
+#: Interval from when the end signal was due to the last transcript event:
+#: ``input_audio_buffer.commit {final: true}`` to ``transcription.done`` on
+#: ``realtime-ws``, the half-close to the stream's last response on
+#: ``riva-grpc``. The end signal is due ``end_signal_delay_ms`` after the
+#: last chunk was due. Only the lane engine records it.
+END_SIGNAL_CLOCK = "client_monotonic/end_signal_sent_to_last_transcript_event"
 
 
 class AudioProgressSample(TypedDict):
@@ -110,6 +116,13 @@ class SessionRequest:
     #: Rate of ``clip_path`` and of the audio on the wire. The adapter
     #: declares it to the server; it never resamples.
     sample_rate_hertz: int = 16_000
+    #: When set, the end signal is due this long after the last chunk was
+    #: due, and the final latency is on :data:`END_SIGNAL_CLOCK`.
+    end_signal_delay_ms: int | None = None
+    #: When set, the scheduled stream start on the client monotonic clock:
+    #: chunk ``i`` is due at this time plus ``i * chunk_ms`` plus its own
+    #: duration. The runner places it on the lane's grid of ticks.
+    stream_start_s: float | None = None
 
 
 @dataclass
@@ -217,3 +230,12 @@ class SessionOutcome:
     runner_started_s: float | None = None
     #: Client-monotonic time just after the adapter returned or failed.
     runner_ended_s: float | None = None
+    #: When each chunk was due, in send order. Delays count from these.
+    chunk_scheduled_times_s: list[float] | None = None
+    #: When the end signal was due, and when it was sent.
+    end_signal_scheduled_s: float | None = None
+    end_signal_sent_s: float | None = None
+    #: Arrival of each event after which the stream's cumulative text is
+    #: longer, and that cumulative text.
+    text_event_times_s: list[float] | None = None
+    text_event_texts: list[str] | None = None
