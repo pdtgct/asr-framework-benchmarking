@@ -39,7 +39,7 @@ FINALIZATION_CLOCK = (
 #: ``realtime-ws``, the half-close to the stream's last response on
 #: ``riva-grpc``. The end signal is due ``end_signal_delay_ms`` after the
 #: last chunk was due. Only the lane engine records it.
-END_SIGNAL_CLOCK = "client_monotonic/end_signal_sent_to_last_transcript_event"
+END_SIGNAL_CLOCK = "client_monotonic/end_signal_due_to_last_transcript_event"
 
 
 class AudioProgressSample(TypedDict):

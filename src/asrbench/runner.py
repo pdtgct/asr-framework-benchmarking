@@ -775,6 +775,11 @@ def next_tick(grid_s: float, tick_s: float, at_s: float) -> float:
     return grid_s + steps * tick_s
 
 
+def grid_chunks(audio_s: float, tick_s: float) -> int:
+    """Return how many chunks of ``tick_s`` a clip of ``audio_s`` sends."""
+    return max(1, math.ceil(round(audio_s / tick_s, 6)))
+
+
 async def _grid_phase(
     config: ResolvedConfig,
     adapter: TransportAdapter,
@@ -835,13 +840,13 @@ async def _grid_phase(
                 stamp=True,
                 stream_start_s=first_due - tick,
             )
+            chunks = grid_chunks(audio_s, tick)
             outcome.protocol_extras["late_restart"] = restart_late
+            outcome.protocol_extras["grid_first_chunk_due_s"] = first_due
+            outcome.protocol_extras["grid_chunks"] = chunks
             outcomes.append(outcome)
-            end_due = outcome.end_signal_scheduled_s
-            if end_due is None:
-                # No end signal was due (a failed session): restart from
-                # the end of its audio as scheduled.
-                end_due = first_due - tick + audio_s + delay
+            # Planned, so a failed session restarts on the same schedule.
+            end_due = first_due + (chunks - 1) * tick + delay
             planned = next_tick(grid, tick, end_due + gap * tick)
             returned = outcome.runner_ended_s or time.monotonic()
             restart_late = returned > planned - tick
@@ -872,6 +877,7 @@ async def _grid_phase(
         "restart_gap_ticks": gap,
         "end_signal_delay_ms": workload.end_signal_delay_ms,
         "late_restarts": sum(late),
+        "play_chunks": [grid_chunks(play[1], tick) for play in plays],
     }
     return groups, record
 

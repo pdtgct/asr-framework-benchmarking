@@ -21,7 +21,7 @@ pub const FINALIZATION_CLOCK: &str =
 /// `asrbench.outcome.END_SIGNAL_CLOCK`: from the end signal
 /// (`input_audio_buffer.commit {final: true}`, or the gRPC half-close) to the
 /// last transcript event (`transcription.done`, or the stream's last response).
-pub const END_SIGNAL_CLOCK: &str = "client_monotonic/end_signal_sent_to_last_transcript_event";
+pub const END_SIGNAL_CLOCK: &str = "client_monotonic/end_signal_due_to_last_transcript_event";
 /// `asrbench.definitions.RIVA_PACING_SCHEDULE`: the schedule name the
 /// engine writes under `protocol_extras.pacing_schedule`.
 pub const PACING_SCHEDULE: &str = "absolute_from_stream_start";

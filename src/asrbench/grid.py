@@ -40,25 +40,31 @@ FINAL_LATENCY_DEFINITION = (
     "Seconds from when the end signal was due (end_signal_delay_ms after "
     "the last chunk was due) to the last transcript event: "
     "transcription.done on realtime-ws, the stream's last response on "
-    "riva-grpc. A session counts when its end signal was due in the "
-    "window. A session in the window without a final counts as slower "
-    "than every other."
+    "riva-grpc. A session counts when its planned end signal was due in "
+    "the window, sent or not. A session in the window that failed, has "
+    "no final, or whose last event came more than TEXT_MATCH_LIMIT_S "
+    "after its end signal was due counts as slower than every other."
 )
 TEXT_DELAY_DEFINITION = (
     "Seconds from when chunk i was due to the first text event whose "
-    "cumulative text, with runs of whitespace collapsed and ends "
-    "stripped, begins with the text map's entry for chunk i of that clip. "
+    "cumulative text begins with the text map's entry for chunk i of that "
+    "clip, both normalized: lower case, letters, digits and apostrophes "
+    "only, single spaces. On realtime-ws a text event is each delta and "
+    "a transcription.done whose text differs from the deltas'. "
     "An entry counts when its chunk was due in the window. An entry with "
     "no such event within TEXT_MATCH_LIMIT_S of its chunk, or whose chunk "
     "was not sent, counts as slower than every other."
 )
 TEXT_MAP_DEFINITION = (
     "For each clip, the cumulative text after each response that "
-    "lengthened it, keyed by the chunk that response answers: response i "
+    "changed it, keyed by the chunk that response answers: response i "
     "answers audio message i, and a response after the last audio message "
     "(the end signal's flush) is keyed by the last chunk. Taken from a "
     "riva-grpc receipt off the grid schedule with at most MAP_MAX_LANES "
-    "lanes; where a clip was played more than once, its first play."
+    "lanes; where a clip was played more than once, its first play that "
+    "completed without an error. The map records its manifest digest, "
+    "checkpoint, build and chunk_ms, and a measure refuses a receipt "
+    "that differs in any of them."
 )
 FIRST_PASS_DEFINITION = (
     "Pooled word error rate, under the receipt's normalization policy, "
@@ -93,8 +99,9 @@ def nearest_rank(values: Sequence[float], q: float) -> float | None:
 
 
 def normalize_text(text: str) -> str:
-    """Collapse runs of whitespace to one space and strip both ends."""
-    return " ".join(text.split())
+    """Lower case, letters, digits and apostrophes only, single spaces."""
+    kept = "".join(c if c.isalnum() or c == "'" else " " for c in text.lower())
+    return " ".join(kept.split())
 
 
 def _in(due: float, window: tuple[float, float]) -> bool:
@@ -115,20 +122,58 @@ def _lane(label: str) -> int:
     return int(label.split("-")[1].removeprefix("lane"))
 
 
+def _planned(outcome: Mapping[str, Any]) -> tuple[float, int]:
+    """Return a session's planned first chunk due time and chunk count."""
+    extras = outcome.get("protocol_extras") or {}
+    first = extras.get("grid_first_chunk_due_s")
+    chunks = extras.get("grid_chunks")
+    if first is None or chunks is None:
+        raise GridError(
+            f"{outcome['label']} has no planned schedule; the receipt "
+            "predates the planned grid record"
+        )
+    return float(first), int(chunks)
+
+
+def _end_due(outcome: Mapping[str, Any], tick: float, delay: float) -> float:
+    first, chunks = _planned(outcome)
+    return first + (chunks - 1) * tick + delay
+
+
+def _failed(outcome: Mapping[str, Any]) -> bool:
+    """Whether a session did not end cleanly within the match limit."""
+    if outcome.get("terminal_status") != "completed":
+        return True
+    if outcome.get("timed_out"):
+        return True
+    return bool(outcome.get("protocol_errors"))
+
+
 def final_latencies(
     trial: Mapping[str, Any], window: tuple[float, float]
 ) -> list[float]:
-    """Return the window's final latencies, ``inf`` for a missing final."""
+    """Return the window's final latencies, ``inf`` for a missing final.
+
+    Every session whose planned end signal was due in the window counts,
+    whether or not it sent one. A session that failed, has no final, or
+    whose last event came more than :data:`TEXT_MATCH_LIMIT_S` after the
+    end signal was due counts as ``inf``.
+    """
+    grid = _grid(trial)
+    tick = float(grid["tick_s"])
+    delay = (grid.get("end_signal_delay_ms") or 0) / 1000
     values: list[float] = []
     for outcome in trial["outcomes"]:
-        due = outcome.get("end_signal_scheduled_s")
-        if due is None or not _in(due, window):
+        due = _end_due(outcome, tick, delay)
+        if not _in(due, window):
             continue
         latency = outcome.get("final_latency_s")
-        done = outcome.get("transcript") is not None
-        values.append(
-            float(latency) if done and latency is not None else math.inf
-        )
+        sent = outcome.get("end_signal_scheduled_s")
+        if _failed(outcome) or latency is None or sent is None:
+            values.append(math.inf)
+            continue
+        value = float(sent) + float(latency) - due
+        values.append(value if value <= TEXT_MATCH_LIMIT_S else math.inf)
     return values
 
 
@@ -148,10 +193,11 @@ def text_delays(
     unmatched = 0
     unsent = 0
     for outcome in trial["outcomes"]:
-        due_times = outcome.get("chunk_scheduled_times_s") or []
         name = outcome["clip_name"]
         if name not in clips:
             raise GridError(f"clip {name} is not in the text map")
+        first, chunks = _planned(outcome)
+        sent = len(outcome.get("chunk_send_times_s") or [])
         events = list(
             zip(
                 outcome.get("text_event_times_s") or [],
@@ -162,20 +208,11 @@ def text_delays(
                 strict=True,
             )
         )
-        if not due_times:
-            # Nothing was sent, so no chunk has a due time to place in a
-            # window; window_health counts the session.
-            continue
         for chunk, text in clips[name]:
-            # A chunk the session did not send was due on its tick.
-            due = (
-                due_times[chunk]
-                if chunk < len(due_times)
-                else due_times[0] + chunk * tick
-            )
+            due = first + min(int(chunk), chunks - 1) * tick
             if not _in(due, window):
                 continue
-            if chunk >= len(due_times):
+            if chunk >= sent:
                 unsent += 1
                 values.append(math.inf)
                 continue
@@ -196,77 +233,104 @@ def text_delays(
     return values, {"unmatched": unmatched, "unsent": unsent}
 
 
-def window_health(
-    trial: Mapping[str, Any], window: tuple[float, float]
-) -> dict[str, Any]:
-    """Client timer lateness, offered load, live sessions, late restarts."""
+def _scheduled_chunks(
+    trial: Mapping[str, Any], window: tuple[float, float], lanes: int
+) -> int:
+    """Chunks due in the window on the schedule without late restarts."""
+    from asrbench.manifest import assign_clip
+
     grid = _grid(trial)
     tick = float(grid["tick_s"])
     gap = int(grid["restart_gap_ticks"])
+    delay = (grid.get("end_signal_delay_ms") or 0) / 1000
+    play_chunks = [int(n) for n in grid["play_chunks"]]
+    total = 0
+    for lane in range(lanes):
+        base = float(grid["origin_s"]) + float(grid["lane_phases_s"][lane])
+        first = base + tick
+        iteration = 0
+        while first < window[1]:
+            chunks = play_chunks[
+                assign_clip(
+                    lane=lane,
+                    iteration=iteration,
+                    lanes=lanes,
+                    clip_count=len(play_chunks),
+                )
+            ]
+            total += sum(
+                1 for i in range(chunks) if _in(first + i * tick, window)
+            )
+            end = first + (chunks - 1) * tick + delay
+            first = _next_tick(base, tick, end + gap * tick)
+            iteration += 1
+    return total
+
+
+def window_health(
+    trial: Mapping[str, Any], window: tuple[float, float]
+) -> dict[str, Any]:
+    """Client timer lateness, offered load, failures, live sessions."""
+    grid = _grid(trial)
+    tick = float(grid["tick_s"])
+    delay = (grid.get("end_signal_delay_ms") or 0) / 1000
     lateness: list[float] = []
     sent = 0
-    lost = 0
     late_restarts = 0
-    by_lane: dict[int, list[Mapping[str, Any]]] = {}
+    failed = 0
+    premature = 0
+    unplaced = 0
     for outcome in trial["outcomes"]:
-        by_lane.setdefault(_lane(outcome["label"]), []).append(outcome)
         due_times = outcome.get("chunk_scheduled_times_s") or []
         send_times = outcome.get("chunk_send_times_s") or []
         for due, at in zip(due_times, send_times, strict=False):
             if _in(due, window):
                 sent += 1
                 lateness.append(at - due)
-        # Chunks of the clip that were never sent, on their ticks.
-        expected = math.ceil(
-            round(outcome["audio_duration_s"] * 1000 / outcome["chunk_ms"], 6)
+        first, chunks = _planned(outcome)
+        touches = _in(first, window) or _in(
+            _end_due(outcome, tick, delay), window
         )
-        if due_times and len(due_times) < expected:
-            for index in range(len(due_times), expected):
-                if _in(due_times[0] + index * tick, window):
-                    lost += 1
-    phases = grid["lane_phases_s"]
-    for lane, outcomes in by_lane.items():
-        ordered = sorted(
-            outcomes, key=lambda o: int(o["label"].rsplit("i", 1)[1])
-        )
-        base = float(grid["origin_s"]) + float(phases[lane])
-        for previous, current in zip(ordered, ordered[1:], strict=False):
-            if not current.get("protocol_extras", {}).get("late_restart"):
-                continue
-            end = previous.get("end_signal_scheduled_s")
-            first = (current.get("chunk_scheduled_times_s") or [None])[0]
-            if end is None or first is None:
-                continue
-            planned = _next_tick(base, tick, end + gap * tick)
-            if _in(first, window) or _in(planned, window):
-                late_restarts += 1
-            at = planned
-            while at < first - 1e-9:
-                if _in(at, window):
-                    lost += 1
-                at += tick
-    unplaced = sum(
-        1
-        for outcome in trial["outcomes"]
-        if not outcome.get("chunk_scheduled_times_s")
-        and outcome.get("runner_started_s") is not None
-        and _in(float(outcome["runner_started_s"]), window)
-    )
+        extras = outcome.get("protocol_extras") or {}
+        if touches and extras.get("late_restart"):
+            late_restarts += 1
+        if touches and not send_times:
+            unplaced += 1
+        if _in(_end_due(outcome, tick, delay), window):
+            if _failed(outcome):
+                failed += 1
+            if int(extras.get("finals_before_end_signal") or 0) > 0:
+                premature += 1
+    lanes = len(grid["lane_phases_s"])
+    scheduled = _scheduled_chunks(trial, window, lanes)
     live = _live_sessions(trial["outcomes"], window)
-    offered = sent / (sent + lost) if sent + lost else None
+    offered = sent / scheduled if scheduled else None
     p99 = nearest_rank(lateness, 0.99)
     return {
         "chunks_sent": sent,
-        "chunks_lost_to_schedule": lost,
+        "chunks_scheduled": scheduled,
         "offered_load": offered,
         "lateness_p50_s": nearest_rank(lateness, 0.50),
         "lateness_p99_s": p99,
         "late_restarts": late_restarts,
         "sessions_without_audio": unplaced,
+        "failed_sessions": failed,
+        "premature_finals": premature,
         "live_sessions_mean": live[0],
         "live_sessions_min": live[1],
         "void": _void(p99, offered),
+        "fail": _fail(failed, premature),
     }
+
+
+def _fail(failed: int, premature: int) -> list[str]:
+    """Pass-rule item 4: every session ends cleanly within 10 s."""
+    reasons = []
+    if failed:
+        reasons.append("failed_sessions")
+    if premature:
+        reasons.append("premature_finals")
+    return reasons
 
 
 def _void(p99: float | None, offered: float | None) -> list[str]:
@@ -332,10 +396,8 @@ def window_measures(
         GridError: The receipt is not on the grid schedule, the map
             comes from another manifest, or a clip is missing from the map.
     """
-    if text_map is not None and text_map.get("manifest_digest") != (
-        _manifest_digest(receipt)
-    ):
-        raise GridError("the text map comes from another manifest")
+    if text_map is not None:
+        _check_binding(text_map, receipt)
     records = []
     for trial in receipt["trials"]:
         grid = _grid(trial)
@@ -420,6 +482,44 @@ def _manifest_digest(receipt: Mapping[str, Any]) -> str | None:
     return None if manifest is None else manifest.get("digest")
 
 
+def _binding(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """What a text map is tied to: the checkpoint, build and chunking."""
+    identity = receipt["identity"]
+    checkpoint = identity["target"]["checkpoint"]
+    recorded = identity["recorded"]
+    return {
+        "checkpoint_id": checkpoint.get("id"),
+        "checkpoint_revision": checkpoint.get("revision"),
+        "engine_version": (recorded.get("engine") or {}).get("version"),
+        "server_version": recorded.get("server_version"),
+        "precision": recorded.get("precision"),
+        "chunk_ms": receipt["resolved_config"]["workload"]["chunk_ms"],
+    }
+
+
+def _check_binding(
+    text_map: Mapping[str, Any], receipt: Mapping[str, Any]
+) -> None:
+    """Refuse a map from another manifest, checkpoint, build or chunking.
+
+    A field the map or the receipt does not record is not compared.
+    """
+    if text_map.get("manifest_digest") != _manifest_digest(receipt):
+        raise GridError("the text map comes from another manifest")
+    have = _binding(receipt)
+    for key, value in (text_map.get("binding") or {}).items():
+        if (
+            value is not None
+            and have.get(key) is not None
+            and value != have[key]
+        ):
+            raise GridError(
+                f"the text map's {key} is {value}, the receipt's {have[key]}"
+            )
+    if (text_map.get("binding") or {}).get("chunk_ms") is None:
+        raise GridError("the text map does not record its chunk_ms")
+
+
 def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Build the text map from a ``riva-grpc`` receipt off the grid.
 
@@ -441,30 +541,34 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
     for trial in receipt["trials"]:
         for outcome in trial["outcomes"]:
             name = outcome["clip_name"]
-            if name in clips or outcome.get("transcript") is None:
+            if name in clips or _failed(outcome):
                 continue
             responses = outcome.get("response_receive_times_s") or []
             chunks = len(outcome.get("chunk_send_times_s") or [])
             if not chunks:
                 continue
-            position = {at: index for index, at in enumerate(responses)}
             entries = []
+            index = 0
             for at, text in zip(
                 outcome.get("text_event_times_s") or [],
                 outcome.get("text_event_texts") or [],
                 strict=True,
             ):
-                index = position.get(at)
-                if index is None:
+                # Events follow responses in order: the next response at
+                # this time is the one that carried the event.
+                while index < len(responses) and responses[index] != at:
+                    index += 1
+                if index >= len(responses):
                     raise GridError(f"{name}: a text event is not a response")
                 entries.append([min(index, chunks - 1), text])
+                index += 1
             clips[name] = entries
             finals[name] = outcome["transcript"]
     return {
         "definition": TEXT_MAP_DEFINITION,
         "source_run_id": receipt.get("run_id"),
         "manifest_digest": _manifest_digest(receipt),
-        "build": receipt["identity"]["recorded"].get("transport_options"),
+        "binding": _binding(receipt),
         "clips": clips,
         "finals": finals,
     }
@@ -557,49 +661,65 @@ def repeatability(
     """Summarize one configuration's servers, each a list of two windows.
 
     A server's value is the mean of its two windows' quantiles. Returns,
-    per figure, the windows' relative differences, their median, the
-    servers' standard deviation s, and the servers needed per route.
+    per figure, the windows' differences, their median as a fraction of
+    the route's mean, the servers' standard deviation s, and the servers
+    needed per route. ``repeatable`` and ``n`` are ``None`` while a figure
+    is missing or infinite, or a window is void or failed.
     """
     if len(servers) < 3:
         raise GridError("the repeatability check needs at least three servers")
+    if any(len(server) != 2 for server in servers):
+        raise GridError("each server needs exactly two windows")
     report: dict[str, Any] = {"servers": len(servers), "figures": {}}
+    invalid = [
+        {
+            "server": index,
+            "trial_index": window.get("trial_index"),
+            "void": window["health"]["void"],
+            "fail": window["health"].get("fail", []),
+        }
+        for index, server in enumerate(servers)
+        for window in server
+        if window["health"]["void"] or window["health"].get("fail")
+    ]
+    report["invalid_windows"] = invalid
     for _, key, r, target in FIGURES:
         raw = [[w.get(key) for w in server] for server in servers]
         if any(v is None for server in raw for v in server):
-            report["figures"][key] = {"available": False}
+            report["figures"][key] = {"available": False, "reason": "missing"}
             continue
-        windows = [[float(v or 0.0) for v in server] for server in raw]
-        if any(len(server) != 2 for server in windows):
-            raise GridError("each server needs exactly two windows")
+        windows = [
+            [float(v) for v in server if v is not None] for server in raw
+        ]
+        if any(math.isinf(v) for server in windows for v in server):
+            report["figures"][key] = {"available": False, "reason": "infinite"}
+            continue
         values = [statistics.fmean(server) for server in windows]
-        differences = [abs(a - b) / ((a + b) / 2) for a, b in windows]
+        differences = [abs(a - b) for a, b in windows]
         mean = statistics.fmean(values)
         s = statistics.stdev(values)
         report["figures"][key] = {
             "available": True,
             "server_values": values,
             "window_differences": differences,
-            "median_window_difference": statistics.median(differences),
+            "median_window_difference": statistics.median(differences) / mean,
             "mean": mean,
             "s": s,
             "servers_needed": servers_needed(s, mean, r, target),
         }
-    p50s = [
-        report["figures"][key]
-        for key in ("final_p50_s", "text_p50_s")
-        if report["figures"].get(key, {}).get("available")
-    ]
-    needed = [
-        f["servers_needed"]
-        for f in report["figures"].values()
-        if f.get("available")
-    ]
+    figures = report["figures"].values()
+    if invalid or not all(f["available"] for f in figures):
+        report["repeatable"] = None
+        report["n"] = None
+        return report
+    needed = [f["servers_needed"] for f in figures]
+    p50s = [report["figures"][k] for k in ("final_p50_s", "text_p50_s")]
+    report["n"] = None if None in needed else max(needed)
     report["repeatable"] = (
-        bool(p50s)
-        and all(f["median_window_difference"] <= 0.05 for f in p50s)
-        and all(n is not None and n <= 8 for n in needed)
+        all(f["median_window_difference"] <= 0.05 for f in p50s)
+        and report["n"] is not None
+        and report["n"] <= 8
     )
-    report["n"] = max((n for n in needed if n is not None), default=None)
     return report
 
 

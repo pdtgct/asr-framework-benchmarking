@@ -84,5 +84,5 @@ jobs:
           ASRBENCH_LOAD_BIN: ${{ github.workspace }}/rust/target/release/asrbench-load
         run: |
           uv venv --python 3.12
-          uv pip install -e ".[dev,websocket]"
-          uv run pytest -q tests/test_lane_engine.py
+          uv pip install -e ".[dev,websocket,riva]"
+          uv run pytest -q tests/test_lane_engine.py tests/test_grid_schedule.py

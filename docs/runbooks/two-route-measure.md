@@ -92,18 +92,26 @@ asrbench repeatability ws-s1.json ws-s2.json ws-s3.json ws-s4.json --map text-ma
 ```
 
 `grid-measure` gives, per window, the final latency and text delay p50 and p99 (nearest
-rank, with a missing final or an unmatched entry counted as slowest), and the window's
-health: timer lateness, offered load against the schedule, late restarts, sessions that
-sent no audio, and the mean and minimum of live sessions. A window is void when the
-lateness p99 is above 5 ms or the offered load is below 98 %. Per receipt it also gives
+rank, with a failed session, a missing final or an unmatched entry counted as slowest), and
+the window's health: timer lateness, offered load (chunks sent against the chunks the
+schedule without late restarts puts in the window), late restarts, sessions that sent no
+audio, failed sessions, finals before the end signal, and the mean and minimum of live
+sessions. Each outcome records its planned first chunk and chunk count, so a session that
+failed keeps its due times. A window is void (`health.void`) when the lateness p99 is above
+5 ms or the offered load is below 98 %. It fails the pass rule's health item
+(`health.fail`) when a session failed or a final came before the end signal. Text is
+compared after the measure's normalization: lower case, letters, digits and apostrophes
+only, single spaces. Per receipt it also gives
 `first_pass`: the pooled word error rate over each manifest row's first play, rows whose
 first play had no transcript, and how many later plays of a row gave a different
 normalized transcript than its first.
 
-`repeatability` takes one receipt per server of one configuration. A server's value is the
-mean of its two windows' quantiles. It reports each figure's window differences, their
-median, the standard deviation *s* between servers, and the servers per route that the
-comparison needs (`asrbench.grid.servers_needed`). `asrbench.grid.pass_rule` applies the
+`repeatability` takes one receipt per server of one configuration and refuses receipts
+with different comparison keys. A server's value is the mean of its two windows'
+quantiles. It reports each figure's window differences, their median as a fraction of the
+route's mean, the standard deviation *s* between servers, and the servers per route that
+the comparison needs (`asrbench.grid.servers_needed`). `repeatable` and `n` stay null
+while a figure is missing (no map yet) or infinite, or a window is void or failed. `asrbench.grid.pass_rule` applies the
 comparison's rule to two routes' server values.
 
 ## CPU check without a GPU

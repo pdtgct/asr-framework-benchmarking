@@ -29,7 +29,7 @@ use crate::protocol::{
     END_SIGNAL_CLOCK, FINALIZATION_CLOCK, NATIVE_LATENCY_CLOCK, PACING_SCHEDULE,
     RESPONSE_LATENCY_CLOCK, SessionOutcome, SessionRequest, admitted,
 };
-use crate::session::{Release, Stop, end_signal_wait, pace_target, stream_start};
+use crate::session::{Release, Stop, end_signal_wait, frame_ms, pace_target, stream_start};
 
 pub mod pb {
     tonic::include_proto!("nvidia.riva");
@@ -58,8 +58,8 @@ struct State {
     outcome: SessionOutcome,
     /// Final transcripts so far, concatenated with no separator.
     finals: String,
-    /// Length in characters of the longest cumulative text seen.
-    longest: usize,
+    /// The cumulative text of the last text event.
+    last_text: String,
     /// The latest response's arrival.
     last_response_s: Option<f64>,
     finals_before_end_signal: u64,
@@ -256,6 +256,14 @@ async fn drive(
     };
     let mut client = RivaSpeechRecognitionClient::new(channel);
 
+    // On the grid the call opens and its config goes one tick before the
+    // first chunk, as the WebSocket route sends its start commit; the
+    // connection itself may be ready earlier.
+    let early_start = match request.stream_start_s {
+        Some(_) => Some(stream_start(request).await),
+        None => None,
+    };
+
     // The request stream: the config, then each chunk; dropping the sender
     // half-closes it.
     let (tx, rx) = mpsc::channel::<StreamingRecognizeRequest>(frames.len() + 1);
@@ -312,13 +320,15 @@ async fn drive(
         }
     }
 
-    let start = stream_start(request).await;
+    let start = match early_start {
+        Some(start) => start,
+        None => stream_start(request).await,
+    };
     state.lock().unwrap().outcome.audio_clock_origin_s = Some(start);
     let mut scheduled_ms = 0.0_f64;
     for frame in &frames {
         let due = if request.pace {
-            let frame_ms = audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0;
-            let due = pace_target(start, scheduled_ms, frame_ms);
+            let due = pace_target(start, scheduled_ms, frame_ms(request, frame));
             sleep_until_s(due).await;
             scheduled_ms += request.chunk_ms as f64;
             Some(due)
@@ -379,14 +389,27 @@ async fn drive(
         .await
         .is_err()
     {
-        let mut state = state.lock().unwrap();
-        state.outcome.timed_out = true;
-        state.outcome.terminal_status = "timed_out".into();
-        state.outcome.error_code = Some("DEADLINE_EXCEEDED".into());
-        state.outcome.error_detail = Some("TimeoutError: final result".into());
+        {
+            let mut state = state.lock().unwrap();
+            state.outcome.timed_out = true;
+            state.outcome.terminal_status = "timed_out".into();
+            state.outcome.error_code = Some("DEADLINE_EXCEEDED".into());
+            state.outcome.error_detail = Some("TimeoutError: final result".into());
+            if request.end_signal_delay_ms.is_some() {
+                // An early final's time is on another clock.
+                state.outcome.final_latency_s = None;
+                state.outcome.final_latency_clock = END_SIGNAL_CLOCK.into();
+            }
+        }
+        // Cancel the call and wait until its reader has let go of the
+        // stream before the outcome is published.
+        drop(call_guard);
+        call.abort();
+        let _ = call.await;
         return Ok(());
     }
     drop(call_guard);
+    let _ = call.await;
 
     let mut state = state.lock().unwrap();
     if let (Some(end), Some(last)) = (state.outcome.end_signal_scheduled_s, state.last_response_s) {
@@ -421,7 +444,7 @@ async fn drive(
 
 /// Map one response onto the outcome, as `riva_grpc._consume` does, and
 /// record a text event when the cumulative text (finals so far, then this
-/// response's interims) grew.
+/// response's interims) changed.
 fn consume(state: &Arc<Mutex<State>>, response: &StreamingRecognizeResponse, now: f64) {
     let mut state = state.lock().unwrap();
     state.last_response_s = Some(now);
@@ -473,9 +496,8 @@ fn consume(state: &Arc<Mutex<State>>, response: &StreamingRecognizeResponse, now
         interim.push_str(text);
     }
     let cumulative = format!("{}{}", state.finals, interim);
-    let length = cumulative.chars().count();
-    if length > state.longest {
-        state.longest = length;
+    if cumulative != state.last_text {
+        state.last_text = cumulative.clone();
         let outcome = &mut state.outcome;
         outcome
             .text_event_times_s
@@ -584,18 +606,20 @@ mod tests {
     }
 
     #[test]
-    fn text_events_count_growth_only() {
+    fn text_events_count_changes_only() {
         let state = Arc::new(Mutex::new(State::default()));
         consume(&state, &response(&[]), 1.0);
         consume(&state, &response(&[("the", false)]), 2.0);
         consume(&state, &response(&[("the", false)]), 3.0);
-        consume(&state, &response(&[("the cat", false)]), 4.0);
-        consume(&state, &response(&[("the cat ", true)]), 5.0);
-        consume(&state, &response(&[("sat", false)]), 6.0);
+        consume(&state, &response(&[("the bat", false)]), 4.0);
+        // A correction of the same length is an event.
+        consume(&state, &response(&[("the cat", false)]), 5.0);
+        consume(&state, &response(&[("the cat ", true)]), 6.0);
+        consume(&state, &response(&[("sat", false)]), 7.0);
         let state = state.lock().unwrap();
         assert_eq!(
             state.outcome.text_event_times_s.as_deref(),
-            Some(&[2.0, 4.0, 5.0, 6.0][..])
+            Some(&[2.0, 4.0, 5.0, 6.0, 7.0][..])
         );
         assert_eq!(
             state

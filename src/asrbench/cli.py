@@ -585,10 +585,6 @@ def _corpus(args: argparse.Namespace) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def _grid_command(args: argparse.Namespace) -> int:
     from asrbench import grid
 
@@ -601,6 +597,14 @@ def _grid_command(args: argparse.Namespace) -> int:
             _write_json(args.out, grid.text_map(load(args.receipt)))
             return 0
         text_map = load(args.text_map) if args.text_map else None
+        receipts = [load(path) for path in args.receipts]
+        if args.command == "repeatability":
+            keys = {r.get("comparison_key") for r in receipts}
+            if len(keys) != 1:
+                raise grid.GridError(
+                    "the receipts have different comparison keys: one "
+                    "configuration only"
+                )
         per_receipt: list[dict[str, Any]] = [
             {
                 "receipt": str(path),
@@ -611,8 +615,7 @@ def _grid_command(args: argparse.Namespace) -> int:
                     else None
                 ),
             }
-            for path in args.receipts
-            for receipt in (load(path),)
+            for path, receipt in zip(args.receipts, receipts, strict=True)
         ]
         if args.command == "grid-measure":
             result: Any = {
@@ -635,3 +638,7 @@ def _grid_command(args: argparse.Namespace) -> int:
         args.out.write_text(text, encoding="utf-8")
     sys.stdout.write(text)
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

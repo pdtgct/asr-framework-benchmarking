@@ -114,6 +114,17 @@ pub fn pace_target(start_s: f64, scheduled_ms: f64, frame_ms: f64) -> f64 {
     start_s + (scheduled_ms + frame_ms) / 1000.0
 }
 
+/// The length a frame is paced at. On a scheduled start (the grid) every
+/// chunk, a short last one included, takes one tick, so chunk `i` is due at
+/// `start + (i + 1) * chunk_ms`; otherwise a frame takes its audio length.
+pub fn frame_ms(request: &SessionRequest, frame: &[u8]) -> f64 {
+    if request.stream_start_s.is_some() {
+        request.chunk_ms as f64
+    } else {
+        audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0
+    }
+}
+
 /// The scheduled stream start: `stream_start_s` when the request sets one,
 /// after sleeping until it, else now.
 pub async fn stream_start(request: &SessionRequest) -> f64 {
@@ -376,6 +387,23 @@ async fn drive(
                         event.get("usage").cloned().unwrap_or(Value::Null),
                     );
                     state.outcome.final_received_s = Some(arrival);
+                    // The last event is a text event when it changes the
+                    // text that the deltas built.
+                    if let Some(done) = state.outcome.transcript.clone() {
+                        if done != state.text {
+                            state.text = done.clone();
+                            state
+                                .outcome
+                                .text_event_times_s
+                                .get_or_insert_with(Vec::new)
+                                .push(arrival);
+                            state
+                                .outcome
+                                .text_event_texts
+                                .get_or_insert_with(Vec::new)
+                                .push(done);
+                        }
+                    }
                     if let Some(origin) = state.outcome.end_signal_scheduled_s {
                         state.outcome.final_latency_s = Some(arrival - origin);
                         state.outcome.final_latency_clock = END_SIGNAL_CLOCK.into();
@@ -540,12 +568,33 @@ async fn drive(
             );
         }
     }
+    // A writer task sends what the timer loop queues, in order, so a slow
+    // socket delays the bytes but never the next chunk's timer, as the gRPC
+    // request stream does.
+    let (queue, mut queued) = mpsc::unbounded_channel::<Value>();
+    let writer_socket = socket.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(payload) = queued.recv().await {
+            send(&writer_socket, &payload).await?;
+        }
+        Ok::<(), String>(())
+    });
+    // Aborts the writer if this future is dropped (a stop) before it is
+    // joined below.
+    struct Writer(Option<JoinHandle<Result<(), String>>>);
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut writer = Writer(Some(writer));
     let mut scheduled_ms = 0.0_f64;
     let mut streamed = true;
     for frame in &frames {
         let due = if request.pace {
-            let frame_ms = audio::seconds(frame.len(), request.sample_rate_hertz) * 1000.0;
-            let due = pace_target(start, scheduled_ms, frame_ms);
+            let due = pace_target(start, scheduled_ms, frame_ms(request, frame));
             sleep_until_s(due).await;
             scheduled_ms += request.chunk_ms as f64;
             Some(due)
@@ -579,7 +628,11 @@ async fn drive(
             "type": "input_audio_buffer.append",
             "audio": base64::engine::general_purpose::STANDARD.encode(frame),
         });
-        send(socket, &payload).await?;
+        if queue.send(payload).is_err() {
+            // The writer failed; its error is returned below.
+            streamed = false;
+            break;
+        }
     }
 
     if streamed {
@@ -598,22 +651,25 @@ async fn drive(
             state.outcome.end_signal_scheduled_s = due.or(state.outcome.end_signal_sent_s);
         }
         shared.lock().unwrap().final_commit_at = Some(now_s());
-        send(
-            socket,
-            &json!({"type": "input_audio_buffer.commit", "final": true}),
-        )
-        .await?;
-        if tokio::time::timeout(timeout, flags.wait_for(|f| f.done))
+        let _ = queue.send(json!({"type": "input_audio_buffer.commit", "final": true}));
+    }
+    drop(queue);
+    let handle = writer.0.take().expect("the writer is joined once");
+    match handle.await {
+        Ok(result) => result?,
+        Err(error) => return Err(format!("RuntimeError: writer task: {error}")),
+    }
+    if streamed
+        && tokio::time::timeout(timeout, flags.wait_for(|f| f.done))
             .await
             .is_err()
-        {
-            shared
-                .lock()
-                .unwrap()
-                .outcome
-                .protocol_extras
-                .insert("timed_out".into(), Value::Bool(true));
-        }
+    {
+        shared
+            .lock()
+            .unwrap()
+            .outcome
+            .protocol_extras
+            .insert("timed_out".into(), Value::Bool(true));
     }
     Ok(())
 }

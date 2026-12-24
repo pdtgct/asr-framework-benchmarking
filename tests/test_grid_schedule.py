@@ -102,7 +102,9 @@ def test_riva_session_times_the_end_signal_and_text(tmp_path: Path) -> None:
     assert outcome.transcript == "w1 w2 w3 "
 
 
-def _grid_config(url: str, transport: str, options: dict[str, Any]) -> Any:
+def _grid_config(
+    url: str, transport: str, options: dict[str, Any], duration_s: float = 0.37
+) -> Any:
     return resolve(
         env={},
         overrides={
@@ -111,7 +113,7 @@ def _grid_config(url: str, transport: str, options: dict[str, Any]) -> Any:
             ("workload", "warmup"): 0,
             ("workload", "trials"): 2,
             ("workload", "chunk_ms"): 80,
-            ("workload", "clip", "duration_s"): 0.4,
+            ("workload", "clip", "duration_s"): duration_s,
             ("workload", "timeout_s"): 5.0,
             ("workload", "end_signal_delay_ms"): 80,
             ("workload", "restart_gap_ticks"): 4,
@@ -145,11 +147,25 @@ def _check_grid(receipt: dict[str, Any]) -> None:
             phase = grid["lane_phases_s"][int(lane.removeprefix("lane"))]
             base = grid["origin_s"] + phase
             previous_end = None
-            for outcome in sorted(outcomes, key=lambda o: o["label"]):
+            ordered = sorted(
+                outcomes, key=lambda o: int(o["label"].rsplit("i", 1)[1])
+            )
+            for outcome in ordered:
                 assert outcome["terminal_status"] in ("", "completed")
-                first = outcome["chunk_scheduled_times_s"][0]
+                dues = outcome["chunk_scheduled_times_s"]
+                first = dues[0]
                 steps = (first - base) / tick
                 assert abs(steps - round(steps)) < 1e-6, (lane, steps)
+                # Every chunk, the short last one included, is on a tick,
+                # and the planned schedule is the one that ran.
+                extras = outcome["protocol_extras"]
+                assert extras["grid_first_chunk_due_s"] == pytest.approx(first)
+                assert extras["grid_chunks"] == len(dues)
+                for index, due in enumerate(dues):
+                    assert due == pytest.approx(first + index * tick)
+                assert outcome["end_signal_scheduled_s"] == pytest.approx(
+                    dues[-1] + grid["end_signal_delay_ms"] / 1000
+                )
                 assert first <= grid["deadline_s"] + 1e-9
                 if previous_end is not None:
                     assert first - previous_end >= 4 * tick - 1e-6
@@ -267,7 +283,10 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
             _run(_map_config(running.endpoint, options), tmp_path)
         )
         loaded = asyncio.run(
-            _run(_grid_config(running.endpoint, "riva-grpc", options), tmp_path)
+            _run(
+                _grid_config(running.endpoint, "riva-grpc", options, 0.4),
+                tmp_path,
+            )
         )
     finally:
         running.stop()
@@ -327,12 +346,13 @@ def test_student_t_matches_tables() -> None:
 def test_repeatability_and_the_pass_rule() -> None:
     from asrbench.grid import pass_rule, repeatability, servers_needed
 
-    def window(final: float, text: float) -> dict[str, float]:
+    def window(final: float, text: float | None) -> dict[str, Any]:
         return {
             "final_p50_s": final,
             "final_p99_s": final * 3,
             "text_p50_s": text,
-            "text_p99_s": text * 3,
+            "text_p99_s": None if text is None else text * 3,
+            "health": {"void": [], "fail": []},
         }
 
     servers = [
@@ -346,6 +366,24 @@ def test_repeatability_and_the_pass_rule() -> None:
     assert report["n"] == 4
     final = report["figures"]["final_p50_s"]
     assert final["median_window_difference"] < 0.05
+    # The median difference is a fraction of the route's mean.
+    assert final["median_window_difference"] == pytest.approx(0.001 / 0.04075)
+    # No decision while a figure is missing or infinite, or a window void.
+    no_map = [[window(0.040, None), window(0.041, None)]] * 3
+    assert repeatability(no_map)["repeatable"] is None
+    assert repeatability(no_map)["n"] is None
+    slowest = [list(server) for server in servers]
+    slowest[0][0] = {**slowest[0][0], "text_p99_s": math.inf}
+    report = repeatability(slowest)
+    assert report["figures"]["text_p99_s"]["reason"] == "infinite"
+    assert report["repeatable"] is None
+    void = [list(server) for server in servers]
+    void[1][1] = {
+        **void[1][1],
+        "health": {"void": ["offered_load"], "fail": []},
+    }
+    report = repeatability(void)
+    assert report["repeatable"] is None and report["invalid_windows"]
     # HC-62: s about 2 ms on a 41 ms p50 needs more than four servers per
     # route for a 7 % bound at r = 1.10.
     needed = servers_needed(0.002, 0.041, 1.10, 0.07)
@@ -358,3 +396,66 @@ def test_repeatability_and_the_pass_rule() -> None:
         [0.050, 0.049, 0.051, 0.050], [0.041, 0.041, 0.040, 0.042], 1.10
     )
     assert slower["passes"] is False
+
+
+def test_failed_and_missing_sessions_count_against_the_window() -> None:
+    from asrbench import grid
+
+    tick = 0.16
+
+    def session(iteration: int, first: float, sent: bool) -> dict[str, Any]:
+        dues = [first + i * tick for i in range(5)] if sent else []
+        return {
+            "label": f"t0-lane0-i{iteration}",
+            "clip_name": "c.wav",
+            "terminal_status": "completed" if sent else "errored",
+            "protocol_errors": [],
+            "transcript": "the cat" if sent else None,
+            "chunk_scheduled_times_s": dues,
+            "chunk_send_times_s": [d + 0.001 for d in dues],
+            "end_signal_scheduled_s": dues[-1] + tick if sent else None,
+            "final_latency_s": 0.02 if sent else None,
+            "text_event_times_s": [dues[-1] + 0.03] if sent else [],
+            "text_event_texts": ["The cat!"] if sent else [],
+            "runner_started_s": first - tick,
+            "runner_ended_s": first + 1.0,
+            "protocol_extras": {
+                "grid_first_chunk_due_s": first,
+                "grid_chunks": 5,
+                "late_restart": False,
+            },
+        }
+
+    record = {
+        "origin_s": 0.0,
+        "lane_phases_s": [0.0],
+        "window_start_s": 1.0,
+        "window_end_s": 3.0,
+        "tick_s": tick,
+        "restart_gap_ticks": 4,
+        "end_signal_delay_ms": 160,
+        "play_chunks": [5],
+    }
+    window = (1.0, 3.0)
+    # The lane's second session (first chunk due 1.60 s) failed to open.
+    trial = {
+        "grid": record,
+        "outcomes": [session(0, 0.16, True), session(1, 1.60, False)],
+    }
+    assert grid.final_latencies(trial, window) == [math.inf]
+    health = grid.window_health(trial, window)
+    assert health["chunks_scheduled"] == 5 and health["chunks_sent"] == 0
+    assert health["offered_load"] == 0.0
+    assert (
+        health["failed_sessions"] == 1 and "failed_sessions" in health["fail"]
+    )
+    # A lane that stalled and never started the session loses it as well.
+    stalled = {"grid": record, "outcomes": [session(0, 0.16, True)]}
+    assert grid.window_health(stalled, window)["offered_load"] == 0.0
+    # Text matches under the measure's normalization.
+    clean = {"grid": record, "outcomes": [session(1, 1.60, True)]}
+    text_map = {"clips": {"c.wav": [[4, "the CAT"]]}}
+    delays, accounting = grid.text_delays(clean, window, text_map, tick)
+    assert delays == [pytest.approx(0.03)] and accounting["unmatched"] == 0
+    assert grid.final_latencies(clean, window) == [pytest.approx(0.02)]
+    assert grid.normalize_text("Don't  stop, NOW!") == "don't stop now"
