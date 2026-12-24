@@ -126,6 +126,7 @@ def _grid_config(
             ("target", "endpoint_url"): url,
             ("target", "model"): "ok",
             ("target", "checkpoint_id"): "declared-weights",
+            ("target", "engine_version"): "build-1",
             ("target", "transport_options"): options,
             (
                 "run",
@@ -224,6 +225,14 @@ def test_grid_schedule_on_realtime_ws(tmp_path: Path) -> None:
     finalization = receipt["trials"][0]["reduction"]["finalization_s"]
     assert finalization["clock"] == END_SIGNAL_CLOCK
     assert finalization["p99"] < 0.15
+    # A WebSocket receipt measures: its empty terminal status is not a
+    # failure (round-2 regression).
+    from asrbench import grid
+
+    for window in grid.window_measures(receipt):
+        assert window["finals"] > 0 and window["finals_missing"] == 0
+        assert window["health"]["failed_sessions"] == 0
+        assert window["health"]["fail"] == []
 
 
 @needs_engine
@@ -263,6 +272,7 @@ def _map_config(url: str, options: dict[str, Any]) -> Any:
             ("target", "endpoint_url"): url,
             ("target", "model"): "ok",
             ("target", "checkpoint_id"): "declared-weights",
+            ("target", "engine_version"): "build-1",
             ("target", "transport_options"): options,
             (
                 "run",
@@ -518,6 +528,32 @@ def test_map_entries_follow_normalized_growth_and_bind_strictly() -> None:
     }
     built = grid.text_map(receipt)
     assert built["clips"]["c.wav"] == [[0, "the"], [1, "the cat"]]
+    # Genuine growth after a retraction is an entry: "a dog" lengthens "a".
+    grown = json.loads(json.dumps(receipt))
+    grown["trials"][0]["outcomes"][0]["text_event_texts"] = [
+        "the",
+        "the cat",
+        "a",
+        "a dog",
+        "a dog ran",
+    ]
+    assert grid.text_map(grown)["clips"]["c.wav"] == [
+        [0, "the"],
+        [1, "the cat"],
+        [3, "a dog"],
+        [3, "a dog ran"],
+    ]
+    # A receipt that declares no build binds nothing, on either side.
+    unbuilt = json.loads(json.dumps(receipt))
+    unbuilt["identity"]["recorded"]["engine"]["version"] = None
+    with pytest.raises(grid.GridError, match="records no engine_version"):
+        grid.text_map(unbuilt)
+    # A receipt from an adapter that records no text events makes no map.
+    silent = json.loads(json.dumps(receipt))
+    del silent["trials"][0]["outcomes"][0]["text_event_texts"]
+    del silent["trials"][0]["outcomes"][0]["text_event_times_s"]
+    with pytest.raises(grid.GridError, match="no text events"):
+        grid.text_map(silent)
     other = json.loads(json.dumps(receipt))
     other["identity"]["recorded"]["engine"]["version"] = None
     with pytest.raises(grid.GridError, match="engine_version"):

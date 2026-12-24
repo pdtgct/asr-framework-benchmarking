@@ -69,12 +69,36 @@ struct State {
 }
 
 /// Abort the call's task, if one is left, and wait until it has let go of
-/// the response stream.
+/// the response stream. If this wait is itself cancelled, the guard puts
+/// the handle back, so the next exit still finds the call and joins it.
 async fn join_call(state: &Arc<Mutex<State>>) {
+    struct Joining<'a> {
+        state: &'a Arc<Mutex<State>>,
+        call: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for Joining<'_> {
+        fn drop(&mut self) {
+            if let Some(call) = self.call.take() {
+                self.state.lock().unwrap().call = Some(call);
+            }
+        }
+    }
     let call = state.lock().unwrap().call.take();
-    if let Some(call) = call {
+    let mut joining = Joining { state, call };
+    if let Some(call) = joining.call.as_mut() {
         call.abort();
         let _ = call.await;
+    }
+    joining.call = None;
+}
+
+/// The next representable time after `last`, so that a response read at
+/// the same clock reading as the one before it still gets a later time.
+fn next_time(last: f64) -> f64 {
+    if last.is_finite() && last >= 0.0 {
+        f64::from_bits(last.to_bits() + 1)
+    } else {
+        last + 1e-9
     }
 }
 
@@ -457,7 +481,7 @@ fn consume(state: &Arc<Mutex<State>>, response: &StreamingRecognizeResponse, now
     // Response times stay strictly increasing, so a text event names its
     // response by time alone.
     let now = match state.last_response_s {
-        Some(last) if now <= last => last + 1e-9,
+        Some(last) if now <= last => next_time(last),
         _ => now,
     };
     state.last_response_s = Some(now);
@@ -600,6 +624,35 @@ fn lane_unavailable(state: &Arc<Mutex<State>>, code: &str, detail: &str) {
 mod tests {
     use super::*;
     use pb::asr::{SpeechRecognitionAlternative, StreamingRecognitionResult};
+
+    #[test]
+    fn next_time_is_later_at_long_uptime() {
+        for last in [0.0, 1.5, 2f64.powi(24), 2f64.powi(30)] {
+            assert!(next_time(last) > last);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_join_leaves_the_call_for_the_next_exit() {
+        let state = Arc::new(Mutex::new(State::default()));
+        // A blocking task ignores abort, so the join has to wait for it.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let call = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            let _ = rx.recv();
+        });
+        // Abort cancels a blocking task that has not started; wait until it has.
+        started_rx.recv().unwrap();
+        state.lock().unwrap().call = Some(call);
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(20), join_call(&state)).await;
+        assert!(cancelled.is_err());
+        assert!(state.lock().unwrap().call.is_some());
+        tx.send(()).unwrap();
+        join_call(&state).await;
+        assert!(state.lock().unwrap().call.is_none());
+    }
 
     fn response(results: &[(&str, bool)]) -> StreamingRecognizeResponse {
         StreamingRecognizeResponse {

@@ -72,7 +72,10 @@ and every session's trace.
 ## Text map
 
 The map gives, for each clip, the normalized cumulative text after each chunk that made it
-longer than before; a change of case or punctuation, or a retraction, adds no entry. It
+longer than the response before; a change of case or punctuation, a retraction, or growth
+back into the last entry's text adds no entry. A map pass and every measured receipt must
+declare the checkpoint and the plugin build (`--engine-version`); a receipt that declares
+none binds nothing and is refused. It
 comes only from Riva, where response *i* answers audio message *i*, from one pass of the
 600 clips at 32 sessions off the grid schedule:
 

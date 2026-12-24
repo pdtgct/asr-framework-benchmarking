@@ -46,6 +46,10 @@ from asrbench.reporters import (
 from asrbench.runner import run_benchmark
 from asrbench.tracking import write_index
 
+# Target fields that may differ between servers of one configuration: where
+# the server listens and the name of the credential variable.
+REPEATABILITY_TARGET_EXEMPT = frozenset({"endpoint_url", "auth_env"})
+
 
 def main(argv: list[str] | None = None) -> int:
     """Run one subcommand.
@@ -605,6 +609,13 @@ def _grid_command(args: argparse.Namespace) -> int:
                         r.get("comparison_key"),
                         r["identity"]["recorded"],
                         r["resolved_config"]["workload"],
+                        {
+                            key: value
+                            for key, value in r["resolved_config"][
+                                "target"
+                            ].items()
+                            if key not in REPEATABILITY_TARGET_EXEMPT
+                        },
                     ],
                     sort_keys=True,
                 )
@@ -613,7 +624,8 @@ def _grid_command(args: argparse.Namespace) -> int:
             if len(keys) != 1:
                 raise grid.GridError(
                     "the receipts differ in comparison key, recorded "
-                    "identity or workload: one configuration only"
+                    "identity, workload or target settings: one "
+                    "configuration only"
                 )
         per_receipt: list[dict[str, Any]] = [
             {

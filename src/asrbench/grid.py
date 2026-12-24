@@ -62,7 +62,8 @@ TEXT_DELAY_DEFINITION = (
 )
 TEXT_MAP_DEFINITION = (
     "For each clip, the normalized cumulative text after each response "
-    "that made it longer than any before, keyed by the chunk that "
+    "that made it longer than the response before, unless it only grew "
+    "back into the last entry's text, keyed by the chunk that "
     "response answers: response i "
     "answers audio message i, and a response after the last audio message "
     "(the end signal's flush) is keyed by the last chunk. Taken from a "
@@ -70,7 +71,8 @@ TEXT_MAP_DEFINITION = (
     "lanes; where a clip was played more than once, its first play that "
     "completed without an error. The map records its manifest digest, "
     "checkpoint, build and chunk_ms, and a measure refuses a receipt "
-    "that differs in any of them."
+    "that differs in any of them or declares no checkpoint, build or "
+    "chunk_ms."
 )
 FIRST_PASS_DEFINITION = (
     "Pooled word error rate, under the receipt's normalization policy, "
@@ -588,6 +590,20 @@ def _binding(receipt: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _require_binding(binding: Mapping[str, Any], what: str) -> None:
+    """Refuse a binding without a declared build or checkpoint.
+
+    Two receipts that both leave the build unrecorded do not show that
+    they ran one build, so equality of ``None`` binds nothing.
+    """
+    for key in ("checkpoint_id", "engine_version", "chunk_ms"):
+        if binding.get(key) is None:
+            raise GridError(
+                f"the {what} records no {key}: declare it "
+                "(--engine-version for the plugin build)"
+            )
+
+
 def _check_binding(
     text_map: Mapping[str, Any], receipt: Mapping[str, Any]
 ) -> None:
@@ -599,6 +615,7 @@ def _check_binding(
     if text_map.get("manifest_digest") != _manifest_digest(receipt):
         raise GridError("the text map comes from another manifest")
     have = _binding(receipt)
+    _require_binding(have, "receipt")
     bound = text_map.get("binding") or {}
     for key in have:
         if bound.get(key) != have[key]:
@@ -624,6 +641,7 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
         raise GridError("a text map comes from a pass off the grid schedule")
     if int(workload["lanes"]) > MAP_MAX_LANES:
         raise GridError(f"a text map comes from at most {MAP_MAX_LANES} lanes")
+    _require_binding(_binding(receipt), "receipt")
     clips: dict[str, list[list[Any]]] = {}
     finals: dict[str, str] = {}
     for trial in receipt["trials"]:
@@ -635,9 +653,9 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
             chunks = len(outcome.get("chunk_send_times_s") or [])
             if not chunks:
                 continue
-            entries = []
+            entries: list[list[Any]] = []
             index = 0
-            longest = 0
+            previous = ""
             for at, text in zip(
                 outcome.get("text_event_times_s") or [],
                 outcome.get("text_event_texts") or [],
@@ -649,13 +667,23 @@ def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
                     index += 1
                 if index >= len(responses):
                     raise GridError(f"{name}: a text event is not a response")
-                # An entry only where the normalized text lengthens: a
-                # change of case or punctuation, or a retraction, adds none.
+                # An entry only where the normalized text is longer than
+                # the event before it: a change of case or punctuation, or a
+                # retraction, adds none, and neither does growing back into
+                # the last entry's text after a retraction.
                 normalized = normalize_text(text)
-                if len(normalized) > longest:
-                    longest = len(normalized)
+                regrown = bool(entries) and entries[-1][1].startswith(
+                    normalized
+                )
+                if len(normalized) > len(previous) and not regrown:
                     entries.append([min(index, chunks - 1), normalized])
+                previous = normalized
                 index += 1
+            if outcome.get("text_event_texts") is None:
+                raise GridError(
+                    f"{name}: the receipt records no text events (use the "
+                    "lane engine)"
+                )
             clips[name] = entries
             finals[name] = outcome["transcript"]
     return {
