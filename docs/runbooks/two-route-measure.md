@@ -1,0 +1,122 @@
+# Two-route measure: Riva gRPC against realtime WebSocket
+
+This runbook measures one server on two routes, `/v1/realtime` (`realtime-ws`) and Riva
+`StreamingRecognize` (`riva-grpc`), with one client, one schedule and one pair of latency
+definitions. The lane engine (`rust/asrbench-load`) runs both routes. The Python runner
+schedules the sessions, and `asrbench.grid` computes the measures.
+
+## What it measures
+
+| Measure | Starts | Stops | Constant |
+|---|---|---|---|
+| Final latency | when the end signal was due, 160 ms after the last chunk was due | `transcription.done` (WebSocket); the stream's last response (Riva) | `asrbench.grid.FINAL_LATENCY_DEFINITION` |
+| Text delay | when chunk *i* was due | the first event whose cumulative text begins with the text map's entry for chunk *i* | `asrbench.grid.TEXT_DELAY_DEFINITION` |
+| First-pass accuracy | each manifest row's first play | its final transcript, scored against the row's reference | `asrbench.grid.FIRST_PASS_DEFINITION` |
+
+The end signal is `input_audio_buffer.commit` with `final: true` on WebSocket and the
+client's half-close on Riva. On WebSocket the client sends `input_audio_buffer.commit` with
+`final: false` before the first chunk, which starts transcription. Riva requests interim
+results and carries no `endpointing_config`. Turn endpointing off on the server, and check
+`protocol_extras.finals_before_end_signal`, which must be 0.
+
+Both measures count from due times, not send times. The client records each chunk's due
+time (`chunk_scheduled_times_s`) and send time (`chunk_send_times_s`). Their difference is
+the client's timer lateness, which voids a window when its p99 is above 5 ms.
+
+## The schedule
+
+`GRID_SCHEDULE_DEFINITION` states it in full. In short:
+
+- Each of the 256 lanes sends 160 ms chunks on its own grid of ticks, with a phase drawn
+  from `phase_seed` plus the trial index, and keeps that phase.
+- Lane *k* plays clips *k*, *k* + 256, *k* + 512, and so on.
+- A lane's next session sends its first chunk four ticks after the end signal was due. If
+  the previous session has not ended by one tick before that, the lane waits, and the
+  client counts a late restart.
+- Each trial is one window: 15 s of ramp, 60 s that count, and 10 s more at full load. Two
+  trials give two windows with two seeds.
+
+## Prepare
+
+1. Build the engine with `cargo build --release` in `rust/`, and put
+   `rust/target/release/asrbench-load` on `PATH` or name it in
+   `transport_options.lane_engine_bin`.
+2. Build the corpus: the first 600 utterances of LibriSpeech `test-clean`, in speaker,
+   chapter and utterance order.
+
+   ```
+   asrbench corpus librispeech --root <LibriSpeech dir> --split test-clean \
+       --limit 600 --out-dir corpus/librispeech-test-clean-first600
+   ```
+
+3. Start the server with the comparison's engine options. On WebSocket, the client uses
+   `session_ack: none` with a 50 ms grace, because core's `/v1/realtime` does not send
+   `session.updated`.
+
+## Run
+
+One server, two windows, per command:
+
+```
+asrbench run --preset presets/two-route-websocket.json --endpoint-url ws://HOST:8000/v1/realtime --out ws-s1.json
+asrbench run --preset presets/two-route-riva.json --endpoint-url HOST:50051 --out riva-s1.json
+```
+
+Use `--lanes N` for another stream count, and `--manifest PATH` for another corpus. The
+receipt records the workload, the target and its declared server options, the client host,
+and every session's trace.
+
+## Text map
+
+The map gives, for each clip, the cumulative text after each chunk that lengthened it. It
+comes only from Riva, where response *i* answers audio message *i*, from one pass of the
+600 clips at 32 sessions off the grid schedule:
+
+```
+asrbench run --preset presets/riva-text-map.json --endpoint-url HOST:50051 --out map-pass.json
+asrbench text-map map-pass.json --out text-map.json
+```
+
+`asrbench.grid.window_measures` refuses a receipt that is not on the grid schedule, so the
+map pass gives no window figure. The map belongs to one plugin build and serves both
+routes.
+
+## Measure
+
+```
+asrbench grid-measure ws-s1.json --map text-map.json --out ws-s1.grid.json
+asrbench repeatability ws-s1.json ws-s2.json ws-s3.json ws-s4.json --map text-map.json
+```
+
+`grid-measure` gives, per window, the final latency and text delay p50 and p99 (nearest
+rank, with a missing final or an unmatched entry counted as slowest), and the window's
+health: timer lateness, offered load against the schedule, late restarts, sessions that
+sent no audio, and the mean and minimum of live sessions. A window is void when the
+lateness p99 is above 5 ms or the offered load is below 98 %. Per receipt it also gives
+`first_pass`: the pooled word error rate over each manifest row's first play, rows whose
+first play had no transcript, and how many later plays of a row gave a different
+normalized transcript than its first.
+
+`repeatability` takes one receipt per server of one configuration. A server's value is the
+mean of its two windows' quantiles. It reports each figure's window differences, their
+median, the standard deviation *s* between servers, and the servers per route that the
+comparison needs (`asrbench.grid.servers_needed`). `asrbench.grid.pass_rule` applies the
+comparison's rule to two routes' server values.
+
+## CPU check without a GPU
+
+`scripts/synthetic_manifest.py` writes 600 clips of low-level noise with durations near
+LibriSpeech's. Use them only against a stand-in engine. On 2026-12-24, against the vLLM
+stand-in engine with the Python frontend on an arm64 laptop container, both routes ran 256
+lanes with no failed session, a timer lateness p99 of 2.2 to 2.3 ms, and the engine
+process at 0.07 to 0.10 of a core. Python's Riva frontend at that revision failed sessions
+whose last chunk was shorter than 80 ms with `abnormal_end`, with this client and with
+`asrbench.adapters.riva_grpc` alike; `--tail-ms 120` avoids that for the client check.
+
+## Future roadmap
+
+| Item | Trigger | Shape |
+|---|---|---|
+| Server settings captured from the server | A server that reports its options | Record them beside the declared options |
+| Engine binary digest | A receipt field for client identity | Recorded beside the adapter name |
+| Offered-load modes | Roadmap step 4 | Request rate and burstiness in the engine |

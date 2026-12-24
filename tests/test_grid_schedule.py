@@ -287,6 +287,16 @@ def test_map_then_measure_on_riva(tmp_path: Path) -> None:
         assert health["offered_load"] == 1.0
         assert health["late_restarts"] == 0
         assert health["live_sessions_min"] >= 1
+    with pytest.raises(grid.GridError, match="manifest"):
+        grid.first_pass_accuracy(loaded)
+    loaded["dataset"]["manifest"] = {"clips": [{"reference": "w1 w2 w3"}]}
+    accuracy = grid.first_pass_accuracy(loaded)
+    assert accuracy["rows"] == accuracy["rows_in_manifest"]
+    assert accuracy["missing"] == 0 and accuracy["wer"] == 0.0
+    assert accuracy["repeats"] > 0 and accuracy["repeats_differing"] == 0
+    later = loaded["trials"][-1]["outcomes"][-1]
+    later["transcript"] = "something else"
+    assert grid.first_pass_accuracy(loaded)["repeats_differing"] == 1
 
 
 def test_nearest_rank_sorts_inf_last() -> None:

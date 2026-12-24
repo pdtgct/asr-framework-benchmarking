@@ -604,9 +604,15 @@ def _grid_command(args: argparse.Namespace) -> int:
         per_receipt: list[dict[str, Any]] = [
             {
                 "receipt": str(path),
-                "windows": grid.window_measures(load(path), text_map),
+                "windows": grid.window_measures(receipt, text_map),
+                "first_pass": (
+                    grid.first_pass_accuracy(receipt)
+                    if receipt["dataset"].get("manifest")
+                    else None
+                ),
             }
             for path in args.receipts
+            for receipt in (load(path),)
         ]
         if args.command == "grid-measure":
             result: Any = {

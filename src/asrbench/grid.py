@@ -12,6 +12,9 @@ events. This module reads them; it never runs a session. Its measures:
   completes, as the text map gives it.
 - **Window health**: client timer lateness, offered load against the
   schedule, live sessions and late restarts.
+- **First-pass accuracy** (:data:`FIRST_PASS_DEFINITION`): pooled word
+  error rate over each manifest row's first play, and the number of later
+  plays whose transcript differs from the first.
 
 The text map comes from a ``riva-grpc`` receipt that is not on the grid
 schedule and has at most :data:`MAP_MAX_LANES` lanes, where the server
@@ -28,6 +31,8 @@ import math
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+from asrbench.wer import edit_counts, normalize
 
 #: Version of the measures this module computes.
 GRID_MEASURE_VERSION = "1"
@@ -54,6 +59,14 @@ TEXT_MAP_DEFINITION = (
     "(the end signal's flush) is keyed by the last chunk. Taken from a "
     "riva-grpc receipt off the grid schedule with at most MAP_MAX_LANES "
     "lanes; where a clip was played more than once, its first play."
+)
+FIRST_PASS_DEFINITION = (
+    "Pooled word error rate, under the receipt's normalization policy, "
+    "over the first play of each manifest row in the receipt (trials in "
+    "order, then by session start). A row whose first play has no "
+    "transcript is counted in missing and not scored. A repeat is a later "
+    "play of the same row; it differs when its transcript, normalized, is "
+    "not the first play's, or when exactly one of the two is missing."
 )
 #: Seconds after its chunk was due within which an entry may match.
 TEXT_MATCH_LIMIT_S = 10.0
@@ -347,6 +360,54 @@ def window_measures(
             )
         records.append(record)
     return records
+
+
+def first_pass_accuracy(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Score each manifest row's first play and count differing repeats."""
+    policy = receipt["resolved_config"]["run"]["pass_policy"][
+        "normalization_policy"
+    ]
+    manifest = receipt["dataset"].get("manifest")
+    if manifest is None:
+        raise GridError("first-pass accuracy needs a manifest receipt")
+    references = [clip["reference"] for clip in manifest["clips"]]
+    first: dict[int, list[str] | None] = {}
+    repeats = differing = 0
+    for trial in receipt["trials"]:
+        plays = sorted(
+            trial["outcomes"],
+            key=lambda o: float(o.get("runner_started_s") or 0),
+        )
+        for outcome in plays:
+            row = int(outcome["entry_index"])
+            text = outcome.get("transcript")
+            tokens = None if text is None else normalize(text, policy)
+            if row not in first:
+                first[row] = tokens
+                continue
+            repeats += 1
+            if tokens != first[row]:
+                differing += 1
+    edits = reference_tokens = missing = 0
+    for row, tokens in first.items():
+        if tokens is None:
+            missing += 1
+            continue
+        reference = normalize(references[row], policy)
+        edits += sum(edit_counts(reference, tokens))
+        reference_tokens += len(reference)
+    return {
+        "definition": FIRST_PASS_DEFINITION,
+        "normalization_policy": policy,
+        "rows": len(first),
+        "rows_in_manifest": len(references),
+        "missing": missing,
+        "edits": edits,
+        "reference_tokens": reference_tokens,
+        "wer": edits / reference_tokens if reference_tokens else None,
+        "repeats": repeats,
+        "repeats_differing": differing,
+    }
 
 
 def text_map(receipt: Mapping[str, Any]) -> dict[str, Any]:
