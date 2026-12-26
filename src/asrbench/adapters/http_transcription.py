@@ -17,21 +17,26 @@ partial results, so streaming mode is refused with ``UNSUPPORTED``.
 
 Timing and error classes follow the other offline transport,
 ``riva-grpc`` unary ``Recognize``, so RTFx, latency per file and WER mean
-the same on both. The clock starts when the request is handed to the
-HTTP client, after the cohort barrier and after the multipart body is
-built, and stops when the response body has been read. First and last
+the same on both. The clip is read and the WAV file built on a worker
+thread before the cohort barrier, so preparing one lane does not hold up
+another lane's clock. The clock starts when the request is handed to the
+HTTP client, after the barrier, and stops when the response body has
+been read. First and last
 audio sent are both that start, so ``final_latency_s`` is the request
 latency and TTFS stays empty. An HTTP status maps to the gRPC status
 name of ``google.rpc.Code``'s HTTP mapping (429 ``RESOURCE_EXHAUSTED``,
 503 ``UNAVAILABLE``, 504 ``DEADLINE_EXCEEDED``, 401 ``UNAUTHENTICATED``,
-403 ``PERMISSION_DENIED``, other 4xx ``INVALID_ARGUMENT`` or
-``NOT_FOUND``, other 5xx ``INTERNAL``), and the same classification
-applies as on gRPC after audio has started: a deadline is a timeout, an
-unreachable host or an authentication refusal is ``lane_unavailable``,
-and any other status or a malformed body is a session error. A refusal
-(429, 503) is therefore an errored session that stays in the
-denominators. The HTTP status is kept beside the code on the protocol
-error.
+403 ``PERMISSION_DENIED``, 400, 413 and 422 ``INVALID_ARGUMENT``, 404
+``NOT_FOUND``, other 5xx ``INTERNAL``, anything else ``UNKNOWN``), and
+the same classification applies as on gRPC after audio has started: a
+deadline is a timeout, a connection that never opened or an
+authentication refusal is ``lane_unavailable``, and any other status, a
+connection lost after it opened (``UNAVAILABLE``) or a malformed body is
+a session error. A refusal (429, 503) is therefore an errored session
+that stays in the denominators. A redirect is not followed, because it
+would upload the clip twice and to a server the receipt does not name;
+it is an errored session. The HTTP status is kept beside the code on the
+protocol error.
 
 A bearer token is read from the environment variable named by
 ``target.auth_env`` for each request. It is not stored on the adapter,
@@ -41,7 +46,8 @@ when ``target.tls_verify`` is true and skips verification when it is
 false, which the receipt records. ``http`` with ``tls_verify`` true is
 refused, since it would record a check that never happened.
 
-``endpoint_url`` is the server origin. ``transport_options.path`` is the
+``endpoint_url`` is the server origin and may not carry a user name or
+password. ``transport_options.path`` is the
 route and defaults to ``/v1/audio/transcriptions``. One connection pool
 per event loop serves every session, so a lane's first request carries
 the TCP (and TLS) connect and later requests reuse the connection, as an
@@ -51,6 +57,7 @@ HTTP client does.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -130,11 +137,11 @@ def status_name(status: int) -> str:
     """Return the gRPC status name an HTTP status maps to.
 
     Args:
-        status: An HTTP response status of 400 or more.
+        status: An HTTP response status outside 200 to 299.
 
     Returns:
         The status name; ``INTERNAL`` for other 5xx and ``UNKNOWN`` for
-        other 4xx.
+        any other status.
     """
     named = _STATUS_NAMES.get(status)
     if named is not None:
@@ -169,7 +176,6 @@ class HttpTranscriptionAdapter:
         allow_insecure_auth: bool,
     ) -> None:
         """Store the route and identity options. Not a token."""
-        self._origin = url
         self._path = path
         self._url = url + path
         self._secure = urlsplit(url).scheme == "https"
@@ -204,6 +210,12 @@ class HttpTranscriptionAdapter:
                 + ", ".join(unknown)
             )
         parts = urlsplit(target.endpoint_url)
+        if "@" in parts.netloc:
+            # The URL is recorded, and aiohttp would send Basic auth.
+            raise ConfigError(
+                "http-transcription endpoint_url may not carry a user name "
+                "or password; name a token variable in target.auth_env"
+            )
         if parts.scheme not in ("http", "https") or not parts.netloc:
             raise ConfigError(
                 "http-transcription endpoint_url must be an http or "
@@ -285,10 +297,12 @@ class HttpTranscriptionAdapter:
             )
             outcome.terminal_status = "errored"
             return outcome
-        self._refuse_plaintext_bearer()
+        headers = self._headers()
         aiohttp = _import_aiohttp()
-        pcm = read_pcm16(request.clip_path, request.sample_rate_hertz)
-        audio_s = len(pcm) / BYTES_PER_SAMPLE / request.sample_rate_hertz
+        pcm_bytes, wav = await asyncio.to_thread(_read_wav, request)
+        audio_s = pcm_bytes / BYTES_PER_SAMPLE / request.sample_rate_hertz
+        body = self._body(aiohttp, request, wav)
+        session = self._session(aiohttp)
         outcome.audio_duration_s = audio_s
         outcome.protocol_extras["adapter"] = self.name
         outcome.protocol_extras["recognition_request"] = self._echo(request)
@@ -305,22 +319,24 @@ class HttpTranscriptionAdapter:
                 return outcome
             outcome.protocol_extras.setdefault("markers", {}).update(released)
             _progress(progress_callback, request.label, "barrier.released")
-        body = self._body(aiohttp, request, pcm)
-        headers = self._headers()
-        session = self._session(aiohttp)
         start = time.monotonic()
         outcome.first_audio_sent_s = start
         outcome.last_audio_sent_s = start
         _progress(
-            progress_callback, request.label, "first_audio.sent", bytes=len(pcm)
+            progress_callback,
+            request.label,
+            "first_audio.sent",
+            bytes=pcm_bytes,
         )
         try:
             async with session.post(
                 self._url,
                 data=body,
                 headers=headers,
-                ssl=None if self._tls_verify or not self._secure else False,
+                ssl=self._tls_verify or not self._secure,
                 timeout=aiohttp.ClientTimeout(total=request.timeout_s),
+                allow_redirects=False,
+                trace_request_ctx=outcome,
             ) as response:
                 payload = await response.read()
                 status = int(response.status)
@@ -330,8 +346,7 @@ class HttpTranscriptionAdapter:
         except Exception as error:  # noqa: BLE001 - the lane stays data
             self._fail(outcome, error, request, progress_callback)
             return outcome
-        outcome.connected = True
-        if status >= 400:
+        if not 200 <= status < 300:
             self._fail_status(outcome, status, payload)
             return outcome
         text, usage = _parse_success(payload)
@@ -366,11 +381,16 @@ class HttpTranscriptionAdapter:
         loop = asyncio.get_running_loop()
         if self._shared is not None and self._shared[0] is loop:
             return self._shared[1]
-        session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+        trace = aiohttp.TraceConfig()
+        trace.on_connection_create_end.append(_connected)
+        trace.on_connection_reuseconn.append(_connected)
+        session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=0), trace_configs=[trace]
+        )
         self._shared = (loop, session)
         return session
 
-    def _body(self, aiohttp: Any, request: SessionRequest, pcm: bytes) -> Any:
+    def _body(self, aiohttp: Any, request: SessionRequest, wav: bytes) -> Any:
         """Build the multipart body: text parts first, then the file."""
         form = aiohttp.FormData()
         form.add_field("model", request.model)
@@ -382,7 +402,7 @@ class HttpTranscriptionAdapter:
             form.add_field(key, value)
         form.add_field(
             "file",
-            pcm16_wav(pcm, request.sample_rate_hertz),
+            io.BytesIO(wav),
             filename=request.clip_path.name,
             content_type="audio/wav",
         )
@@ -499,7 +519,10 @@ class HttpTranscriptionAdapter:
             outcome.error_code = "DEADLINE_EXCEEDED"
             outcome.error_detail = type(error).__name__
             return
-        if isinstance(error, OSError):
+        aiohttp = _import_aiohttp()
+        if not outcome.connected and isinstance(
+            error, (OSError, aiohttp.ClientConnectionError)
+        ):
             self._mark_lane_unavailable(outcome, "UNAVAILABLE", detail, None)
             _progress(
                 progress_callback,
@@ -508,8 +531,19 @@ class HttpTranscriptionAdapter:
                 code="UNAVAILABLE",
             )
             return
+        # The server accepted the connection and then failed the session.
+        lost = isinstance(
+            error,
+            (
+                OSError,
+                aiohttp.ClientConnectionError,
+                aiohttp.ClientPayloadError,
+            ),
+        )
         outcome.terminal_status = "errored"
-        self._record_error(outcome, type(error).__name__, detail)
+        self._record_error(
+            outcome, "UNAVAILABLE" if lost else type(error).__name__, detail
+        )
 
     def _mark_lane_unavailable(
         self,
@@ -527,6 +561,17 @@ class HttpTranscriptionAdapter:
         outcome.final_received_s = None
         outcome.timed_out = False
         self._record_error(outcome, code, detail, status)
+
+
+async def _connected(_session: Any, context: Any, _params: Any) -> None:
+    """Mark the outcome connected: its request has an open connection."""
+    context.trace_request_ctx.connected = True
+
+
+def _read_wav(request: SessionRequest) -> tuple[int, bytes]:
+    """Read one clip and return its PCM length and the WAV file to post."""
+    pcm = read_pcm16(request.clip_path, request.sample_rate_hertz)
+    return len(pcm), pcm16_wav(pcm, request.sample_rate_hertz)
 
 
 def _new_outcome(request: SessionRequest) -> SessionOutcome:

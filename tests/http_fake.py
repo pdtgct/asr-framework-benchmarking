@@ -20,6 +20,11 @@ case of a test:
 ``bad-json``    200 with a body that is not JSON
 ``no-text``     200 with a JSON object that has no ``text``
 ``plain-500``   500 with a non-JSON body
+``redirect``    307 to the other route
+``drop``        closes the connection before any response
+``truncate``    closes the connection inside the response body
+
+``modes`` names a behaviour per uploaded file name and takes precedence.
 """
 
 from __future__ import annotations
@@ -73,10 +78,14 @@ class FakeTranscription:
     """The scripted server. ``requests`` is in arrival order."""
 
     def __init__(
-        self, scripts: dict[str, str] | None = None, text: str = "hello world"
+        self,
+        scripts: dict[str, str] | None = None,
+        text: str = "hello world",
+        modes: dict[str, str] | None = None,
     ) -> None:
         """Script a text per uploaded file name, or one default text."""
         self.scripts = dict(scripts or {})
+        self.modes = dict(modes or {})
         self.text = text
         self.requests: list[Received] = []
         self._runner: web.AppRunner | None = None
@@ -100,14 +109,14 @@ class FakeTranscription:
         if self._runner is not None:
             await self._runner.cleanup()
 
-    async def _handle(self, request: web.Request) -> web.Response:
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
         seen = Received(
             path=request.path,
             authorization=request.headers.get("Authorization"),
             accept=request.headers.get("Accept"),
         )
         reader = await request.multipart()
-        async for part in reader:
+        while (part := await reader.next()) is not None:
             assert isinstance(part, BodyPartReader)
             if part.name == "file":
                 seen.file_name = part.filename or ""
@@ -116,10 +125,12 @@ class FakeTranscription:
             else:
                 seen.fields[str(part.name)] = await part.text()
         self.requests.append(seen)
-        return await self._answer(seen)
+        return await self._answer(request, seen)
 
-    async def _answer(self, seen: Received) -> web.Response:
-        mode = seen.fields.get("model", "ok")
+    async def _answer(
+        self, request: web.Request, seen: Received
+    ) -> web.StreamResponse:
+        mode = self.modes.get(seen.file_name) or seen.fields.get("model", "ok")
         reply: dict[str, Any] = {
             "text": self.scripts.get(seen.file_name, self.text),
             "usage": {"type": "duration", "seconds": 3},
@@ -144,4 +155,16 @@ class FakeTranscription:
             return web.json_response({"usage": {"seconds": 1}})
         elif mode == "plain-500":
             return web.Response(text="boom", status=500)
+        elif mode == "redirect":
+            return web.Response(
+                status=307, headers={"Location": self.origin + FRONTEND_PATH}
+            )
+        elif mode in ("drop", "truncate"):
+            broken = web.StreamResponse(headers={"Content-Length": "100"})
+            if mode == "truncate":
+                await broken.prepare(request)
+                await broken.write(b'{"text": "hel')
+            assert request.transport is not None
+            request.transport.abort()
+            return broken
         return web.json_response(reply)

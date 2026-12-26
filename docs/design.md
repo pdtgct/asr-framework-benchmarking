@@ -130,7 +130,11 @@ score.
 ### Receipt and reporters
 
 The receipt is JSON, authoritative, and one per run. Schema
-`asrbench-receipt/6` and measurement semantics `6`. Schema 6 adds the
+`asrbench-receipt/9` and measurement semantics `7`. Schema 9 adds one emitted
+definition, `HTTP_OFFLINE_TRANSCRIPTION_DEFINITION`, and changes no field, so a
+schema 8 receipt holds the same numbers under the same definitions; `compare`
+still refuses the pair, because the schema version is part of the comparison
+key. Schema 6 adds the
 Riva compat intermediate/final split, `n_trailing_extra_ignored`, and a
 measured `pacing_fidelity` block (it leaves the `unavailable` list), and
 records `response_final_flags` on each outcome. It also records NIM

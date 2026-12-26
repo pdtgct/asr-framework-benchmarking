@@ -58,7 +58,9 @@ protocol error.
 | 429 `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`, other 4xx and 5xx | errored |
 | 504 or 408, or no response in `timeout_s` | timed out (`DEADLINE_EXCEEDED`) |
 | 401, 403 | `lane_unavailable` |
-| connection refused or reset | `lane_unavailable` (`UNAVAILABLE`) |
+| connection never opened | `lane_unavailable` (`UNAVAILABLE`) |
+| connection lost after it opened | errored (`UNAVAILABLE`) |
+| a redirect, which is not followed | errored (`UNKNOWN`) |
 | 200 without a `text` field | errored (`MALFORMED_RESPONSE`) |
 
 Every failed session stays in the denominators. A bearer token is read from the

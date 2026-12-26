@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pytest
 
 pytest.importorskip("aiohttp")
 
+from asrbench.adapters import http_transcription
 from asrbench.adapters.http_transcription import (
     HttpTranscriptionAdapter,
     status_name,
@@ -265,6 +267,64 @@ def test_an_unreachable_server_is_an_unopened_lane(tmp_path: Path) -> None:
     assert outcome.final_latency_s is None
 
 
+@pytest.mark.parametrize("model", ["drop", "truncate"])
+def test_a_connection_lost_after_it_opened_is_a_session_error(
+    tmp_path: Path, model: str
+) -> None:
+    outcome = _run(FakeTranscription(), tmp_path, model=model)
+    assert outcome.terminal_status == "errored"
+    assert outcome.error_code == "UNAVAILABLE"
+    assert outcome.connected is True
+    assert outcome.first_audio_sent_s is not None
+    assert outcome.transcript is None
+    assert outcome.final_latency_s is None
+
+
+def test_a_redirect_is_not_followed(tmp_path: Path) -> None:
+    fake = FakeTranscription()
+    outcome = _run(fake, tmp_path, model="redirect")
+    assert [seen.path for seen in fake.requests] == [CORE_PATH]
+    assert outcome.terminal_status == "errored"
+    assert outcome.error_code == "UNKNOWN"
+    assert outcome.protocol_errors[0]["http_status"] == 307
+
+
+def test_preparing_a_clip_does_not_hold_up_another_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = http_transcription._read_wav
+    slow = threading.Event()
+
+    def read(request: SessionRequest) -> tuple[int, bytes]:
+        if request.label == "slow":
+            assert slow.wait(5.0)
+        return real(request)
+
+    monkeypatch.setattr(http_transcription, "_read_wav", read)
+
+    async def run() -> tuple[SessionOutcome, SessionOutcome]:
+        fake = FakeTranscription()
+        origin = await fake.start()
+        adapter = HttpTranscriptionAdapter.from_target(_target(origin))
+        clip = _wav(tmp_path, 0.2)
+        try:
+            waiting = asyncio.create_task(
+                adapter.run(_request(clip, label="slow"))
+            )
+            await asyncio.sleep(0)
+            # Completes while the other clip is still being read.
+            first = await asyncio.wait_for(adapter.run(_request(clip)), 4.0)
+            slow.set()
+            return first, await waiting
+        finally:
+            slow.set()
+            await adapter.aclose()
+            await fake.stop()
+
+    first, second = asyncio.run(run())
+    assert first.terminal_status == second.terminal_status == "completed"
+
+
 def test_the_barrier_releases_before_the_request(tmp_path: Path) -> None:
     async def run() -> tuple[list[SessionOutcome], FakeTranscription]:
         fake = FakeTranscription()
@@ -381,6 +441,8 @@ def test_send_language_false_and_extra_fields(tmp_path: Path) -> None:
     [
         (_target("host:8000"), "http or https origin"),
         (_target("http://h:1/v1/audio/transcriptions"), "server origin"),
+        (_target("http://user:secret@h:1"), "user name or password"),
+        (_target("https://token@h"), "user name or password"),
         (_target("http://h:1", path="v1/x"), "starting with /"),
         (_target("http://h:1", pth="/x"), "unknown http-transcription"),
         (_target("http://h:1", send_language="yes"), "must be a bool"),
@@ -410,6 +472,7 @@ def test_status_names_follow_the_http_mapping() -> None:
     assert status_name(504) == "DEADLINE_EXCEEDED"
     assert status_name(502) == "INTERNAL"
     assert status_name(418) == "UNKNOWN"
+    assert status_name(302) == "UNKNOWN"
 
 
 # --- through the runner: receipt keeps what re-scoring needs -------------
@@ -440,7 +503,9 @@ def _manifest(root: Path) -> Path:
     return root / "manifest.json"
 
 
-def _config(manifest: Path, origin: str) -> ResolvedConfig:
+def _config(
+    manifest: Path, origin: str, timeout_s: float = 10.0
+) -> ResolvedConfig:
     config = resolve(
         env={},
         overrides={
@@ -451,7 +516,7 @@ def _config(manifest: Path, origin: str) -> ResolvedConfig:
             ("workload", "iterations"): 3,
             ("workload", "trials"): 1,
             ("workload", "lanes"): 1,
-            ("workload", "timeout_s"): 10,
+            ("workload", "timeout_s"): timeout_s,
             ("run", "output_path"): "receipt.json",
             ("run", "pass_policy", "normalization_policy"): "corpus_reference",
             ("run", "pass_policy", "sustainability_policy"): (
@@ -467,7 +532,10 @@ def _config(manifest: Path, origin: str) -> ResolvedConfig:
     return replace(config, target=replace(config.target, transport_options={}))
 
 
-def test_the_runner_scores_an_offline_http_corpus(tmp_path: Path) -> None:
+def _benchmark(
+    tmp_path: Path, fake: FakeTranscription, timeout_s: float = 10.0
+) -> dict[str, Any]:
+    """Run the three-clip corpus once; the trial spans exactly 2 s."""
     hardware = collect_hardware(
         FixedProbe(None),
         cpu_model="injected-cpu",
@@ -481,18 +549,11 @@ def test_the_runner_scores_an_offline_http_corpus(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path / "m")
 
     async def run() -> dict[str, Any]:
-        fake = FakeTranscription(
-            scripts={
-                "c0.wav": "hello world",
-                "c1.wav": "the quick brown dog",
-                "c2.wav": "",
-            }
-        )
         origin = await fake.start()
         try:
             return await run_benchmark(
-                _config(manifest, origin),
-                clock=AdvancingClock(1.0),
+                _config(manifest, origin, timeout_s),
+                clock=AdvancingClock(2.0),
                 hardware=hardware,
                 git_state=GitState(
                     commit="unknown", dirty=True, available=False
@@ -508,7 +569,20 @@ def test_the_runner_scores_an_offline_http_corpus(tmp_path: Path) -> None:
         finally:
             await fake.stop()
 
-    receipt = asyncio.run(run())
+    return asyncio.run(run())
+
+
+def test_the_runner_scores_an_offline_http_corpus(tmp_path: Path) -> None:
+    receipt = _benchmark(
+        tmp_path,
+        FakeTranscription(
+            scripts={
+                "c0.wav": "hello world",
+                "c1.wav": "the quick brown dog",
+                "c2.wav": "",
+            }
+        ),
+    )
     corpus = receipt["summary"]["pooled"]["wer"]["corpus"]
     # 1 substitution in c1 and 2 deletions in c2, over 2 + 4 + 2 words.
     assert corpus["edits"] == 3
@@ -527,3 +601,36 @@ def test_the_runner_scores_an_offline_http_corpus(tmp_path: Path) -> None:
     }
     assert references == _CLIPS
     assert all(o["final_latency_s"] > 0 for o in outcomes)
+
+
+def test_failed_sessions_stay_in_the_counts_and_the_offered_audio(
+    tmp_path: Path,
+) -> None:
+    # c0 completes, c1 is refused and c2 times out: 0.32, 0.48 and 0.64 s
+    # of audio offered in a trial of exactly 2 s.
+    receipt = _benchmark(
+        tmp_path,
+        FakeTranscription(modes={"c1.wav": "refuse-429", "c2.wav": "slow"}),
+        timeout_s=0.5,
+    )
+    pooled = receipt["summary"]["pooled"]
+    counts = pooled["counts"]
+    assert counts["attempted"] == 3
+    assert counts["completed"] == counts["productive"] == 1
+    assert counts["errored"] == 1
+    assert counts["timed_out"] == 1
+    assert counts["lane_unavailable"] == 0
+    rtfx = receipt["trials"][0]["reduction"]["aggregate_rtfx"]
+    assert rtfx["offered_audio_s"] == pytest.approx(1.44)
+    assert rtfx["successful_audio_s"] == pytest.approx(0.32)
+    assert rtfx["benchmark_span_s"] == pytest.approx(2.0)
+    assert rtfx["value"] == pytest.approx(0.72)
+    outcomes = receipt["trials"][0]["outcomes"]
+    assert [o["final_latency_s"] is not None for o in outcomes] == [
+        True,
+        False,
+        False,
+    ]
+    # A failed session's words are deletions, so failing does not lower WER.
+    corpus = pooled["wer"]["corpus"]
+    assert (corpus["edits"], corpus["reference_tokens"]) == (6, 8)
