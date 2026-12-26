@@ -34,7 +34,7 @@ jobs:
       - name: Create the environment
         run: |
           uv venv --python ${{ matrix.python-version }}
-          uv pip install -e ".[dev,websocket,riva]"
+          uv pip install -e ".[dev,websocket,http,riva]"
 
       - name: Lint
         run: uv run ruff check .
@@ -84,5 +84,5 @@ jobs:
           ASRBENCH_LOAD_BIN: ${{ github.workspace }}/rust/target/release/asrbench-load
         run: |
           uv venv --python 3.12
-          uv pip install -e ".[dev,websocket,riva]"
+          uv pip install -e ".[dev,websocket,http,riva]"
           uv run pytest -q tests/test_lane_engine.py tests/test_grid_schedule.py

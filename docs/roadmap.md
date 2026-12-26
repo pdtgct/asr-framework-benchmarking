@@ -146,7 +146,8 @@ so it describes an interface that has survived a second transport.
 
 StreamingRecognize, the NIM compatibility preset, and the NIM transcription
 WebSocket are in the tree, and so is offline `Recognize` (`riva-grpc` with
-`--mode offline`). The step stays open until its published offline commands are
+`--mode offline`). The offline HTTP file transcription adapter (`http-transcription`)
+is in the tree too, so the same offline measures run over HTTP. The step stays open until its published offline commands are
 reproduced and recorded.
 
 Vendor lanes that require entitlement must degrade to "lane unavailable" rather than

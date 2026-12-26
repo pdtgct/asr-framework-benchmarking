@@ -94,7 +94,10 @@ Implemented adapters: the mock, the vLLM realtime WebSocket dialect (`realtime-w
 NVIDIA Riva public gRPC (`riva-grpc`), and the NIM transcription WebSocket
 (`nim-realtime`, `/v1/realtime?intent=transcription`). `nim-realtime` is not the
 vLLM dialect. `riva-grpc` covers both Riva calls: `StreamingRecognize`, and in offline mode one
-unary `Recognize` per session. An adapter for offline HTTP transcription is still planned.
+unary `Recognize` per session. The offline HTTP adapter (`http-transcription`, needs the `http`
+extra) posts one multipart file per session to an OpenAI-style transcription route. It is offline
+only, and its timing, barrier and error classes follow the unary `Recognize` so the two offline
+transports report comparable RTFx, latency per file and WER. See [`offline-http.md`](offline-http.md).
 
 ### Runner
 
