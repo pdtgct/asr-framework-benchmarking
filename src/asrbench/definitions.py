@@ -29,7 +29,7 @@ TTFS_CLOCK = NATIVE_LATENCY_CLOCK
 #: ``end_signal_sent_s``, ``text_event_times_s``, ``text_event_texts``), a
 #: trial's ``grid`` record, and the grid workload fields, which are hashed
 #: only when set.
-SCHEMA_VERSION = "asrbench-receipt/8"
+SCHEMA_VERSION = "asrbench-receipt/9"
 
 #: Bumped when reducer or comparison-key semantics change. Replaces the
 #: git commit in the hard comparison key, so a docs-only commit does not
@@ -666,6 +666,26 @@ RIVA_OFFLINE_RECOGNIZE_DEFINITION = (
     "audio_processed; asrbench uses the clip duration, keeps the server "
     "value as server_audio_processed_s residue, and reports "
     "server_audio_rtfx beside it (SERVER_AUDIO_RTFX_DEFINITION)."
+)
+HTTP_OFFLINE_TRANSCRIPTION_DEFINITION = (
+    "In offline mode http-transcription posts the whole clip as one "
+    "multipart WAV file to an OpenAI-style transcription route and reads "
+    "one JSON body (response_format json, stream false). The clock starts "
+    "when the request is handed to the HTTP client, after the clip is read "
+    "and the lane barrier, and stops when the response body has been read. "
+    "First and last audio sent are both that start, so finalization_s is "
+    "the request latency, as for the riva-grpc offline Recognize, and TTFS "
+    "is empty. Lanes are requests kept in flight. The span of "
+    "aggregate_rtfx also covers each lane's first TCP connect, because one "
+    "connection pool serves the run and a lane's first request opens its "
+    "connection; later requests reuse it. A refusal such as 429 or 503, an "
+    "error body, a redirect, a lost connection, a timeout and a body "
+    "without text each leave the session in the denominators as an errored "
+    "or timed-out session, with the HTTP status, if there was one, on its "
+    "protocol error; an empty text is a completed session with an empty "
+    "transcript. Word offsets and word_latency_s are not applicable. The "
+    "server's usage seconds are an integer and are kept as "
+    "server_usage_audio_s residue only."
 )
 SERVER_AUDIO_RTFX_CLOCK = "client_monotonic/benchmark_wall_span"
 SERVER_AUDIO_RTFX_DEFINITION = (

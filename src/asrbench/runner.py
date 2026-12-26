@@ -258,6 +258,12 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
         from asrbench.adapters.nim_realtime import NimRealtimeAdapter
 
         return NimRealtimeAdapter.from_target(target)
+    if target.transport == "http-transcription":
+        from asrbench.adapters.http_transcription import (
+            HttpTranscriptionAdapter,
+        )
+
+        return HttpTranscriptionAdapter.from_target(target)
     raise ConfigError(
         f"unknown transport {target.transport!r}. A further protocol "
         "plugs in by handling its transport name in load_adapter. An "

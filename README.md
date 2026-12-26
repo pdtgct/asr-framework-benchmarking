@@ -29,8 +29,11 @@ into the WAV that preset names and prints the WAV sha256. Set `--model` to the
 (`/v1/realtime?intent=transcription`). That is a different dialect from
 `realtime-ws`. With `--mode offline --no-pacing`, `riva-grpc` sends each clip in one unary
 `Recognize` and reports offline RTFx
-([how to run it](docs/runbooks/air-gapped-nim.md#61-offline-tables)). There is no adapter for an HTTP
-file transcription endpoint yet.
+([how to run it](docs/runbooks/air-gapped-nim.md#61-offline-tables)).
+`http-transcription` posts each clip as one multipart file to an OpenAI-style
+transcription route and reports the same offline RTFx, latency per file and WER;
+it is offline only and needs the `http` extra
+([how to run it](docs/offline-http.md)).
 See [`docs/roadmap.md`](docs/roadmap.md).
 
 `realtime-ws` runs from the command line with either of two clients, chosen by
@@ -51,6 +54,7 @@ versioning.
 | [`docs/corpus.md`](docs/corpus.md) | Which audio answers which question, and how each artifact is prepared |
 | [`docs/roadmap.md`](docs/roadmap.md) | Current position and the remaining steps |
 | [`docs/receipt-schema.md`](docs/receipt-schema.md) | Generated receipt shape and the emitted definition strings |
+| [`docs/offline-http.md`](docs/offline-http.md) | Offline HTTP file transcription: routes, request shape, outcomes |
 | [`docs/lane-engine.md`](docs/lane-engine.md) | The Rust lane engine: protocol, failure modes, acceptance |
 | [`AGENTS.md`](AGENTS.md) | Working rules — canonical for both humans and agents |
 
