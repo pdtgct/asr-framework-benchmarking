@@ -390,7 +390,9 @@ class HttpTranscriptionAdapter:
         self._shared = (loop, session)
         return session
 
-    def _body(self, aiohttp: Any, request: SessionRequest, wav: bytes) -> Any:
+    def _body(
+        self, aiohttp: Any, request: SessionRequest, wav: io.BytesIO
+    ) -> Any:
         """Build the multipart body: text parts first, then the file."""
         form = aiohttp.FormData()
         form.add_field("model", request.model)
@@ -402,7 +404,7 @@ class HttpTranscriptionAdapter:
             form.add_field(key, value)
         form.add_field(
             "file",
-            io.BytesIO(wav),
+            wav,
             filename=request.clip_path.name,
             content_type="audio/wav",
         )
@@ -568,10 +570,18 @@ async def _connected(_session: Any, context: Any, _params: Any) -> None:
     context.trace_request_ctx.connected = True
 
 
-def _read_wav(request: SessionRequest) -> tuple[int, bytes]:
-    """Read one clip and return its PCM length and the WAV file to post."""
+def _read_wav(request: SessionRequest) -> tuple[int, io.BytesIO]:
+    """Read one clip and return its PCM length and the WAV file to post.
+
+    The WAV is written into the buffer rather than passed to its
+    constructor. A buffer built from ``bytes`` shares them until aiohttp
+    asks for its size, and that copies the whole file inside the clock.
+    """
     pcm = read_pcm16(request.clip_path, request.sample_rate_hertz)
-    return len(pcm), pcm16_wav(pcm, request.sample_rate_hertz)
+    wav = io.BytesIO()
+    wav.write(pcm16_wav(pcm, request.sample_rate_hertz))
+    wav.seek(0)
+    return len(pcm), wav
 
 
 def _new_outcome(request: SessionRequest) -> SessionOutcome:

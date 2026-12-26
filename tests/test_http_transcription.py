@@ -7,7 +7,9 @@ extra for the client and the fake server.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +18,8 @@ from typing import Any
 import pytest
 
 pytest.importorskip("aiohttp")
+
+import aiohttp
 
 from asrbench.adapters import http_transcription
 from asrbench.adapters.http_transcription import (
@@ -295,7 +299,7 @@ def test_preparing_a_clip_does_not_hold_up_another_request(
     real = http_transcription._read_wav
     slow = threading.Event()
 
-    def read(request: SessionRequest) -> tuple[int, bytes]:
+    def read(request: SessionRequest) -> tuple[int, io.BytesIO]:
         if request.label == "slow":
             assert slow.wait(5.0)
         return real(request)
@@ -323,6 +327,19 @@ def test_preparing_a_clip_does_not_hold_up_another_request(
 
     first, second = asyncio.run(run())
     assert first.terminal_status == second.terminal_status == "completed"
+
+
+def test_building_the_request_does_not_copy_the_file(tmp_path: Path) -> None:
+    request = _request(_wav(tmp_path, 60.0))
+    _, wav = http_transcription._read_wav(request)
+    before = sys.getsizeof(wav)
+    adapter = HttpTranscriptionAdapter.from_target(_target("http://h:1"))
+    form = adapter._body(aiohttp, request, wav)
+    payload = form()
+    # The file is already in the buffer that is sent, before the clock.
+    assert payload.size is not None and payload.size > 60 * 32_000
+    assert before > 60 * 32_000
+    assert sys.getsizeof(wav) == before
 
 
 def test_the_barrier_releases_before_the_request(tmp_path: Path) -> None:

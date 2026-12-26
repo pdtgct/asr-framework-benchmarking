@@ -31,7 +31,7 @@ dependencies = []
 # One extra per transport, so installing the framework never pulls a client
 # library for a protocol you are not measuring.
 websocket = ["aiohttp>=3.10"]
-http = ["aiohttp>=3.10"]
+http = ["aiohttp>=3.12"]
 riva = ["nvidia-riva-client>=2.26.0", "grpcio>=1.62"]
 dev = [
     "pytest>=8",
