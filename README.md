@@ -27,7 +27,10 @@ is not a pass gate. `scripts/prepare_librispeech_clip.py` turns the locked FLAC
 into the WAV that preset names and prints the WAV sha256. Set `--model` to the
 `model_name` the server reports. `nim-realtime` speaks the public NIM transcription WebSocket
 (`/v1/realtime?intent=transcription`). That is a different dialect from
-`realtime-ws`. Offline Recognize is not implemented, so roadmap step 3 is not closed.
+`realtime-ws`. With `--mode offline --no-pacing`, `riva-grpc` sends each clip in one unary
+`Recognize` and reports offline RTFx
+([how to run it](docs/runbooks/air-gapped-nim.md#61-offline-tables)). There is no adapter for an HTTP
+file transcription endpoint yet.
 See [`docs/roadmap.md`](docs/roadmap.md).
 
 `realtime-ws` runs from the command line with either of two clients, chosen by

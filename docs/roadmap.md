@@ -145,8 +145,9 @@ not a second protocol. An adapter-authoring guide is written after this, not bef
 so it describes an interface that has survived a second transport.
 
 StreamingRecognize, the NIM compatibility preset, and the NIM transcription
-WebSocket are in the tree. Offline Recognize is not implemented, so this step
-is not done.
+WebSocket are in the tree, and so is offline `Recognize` (`riva-grpc` with
+`--mode offline`). The step stays open until its published offline commands are
+reproduced and recorded.
 
 Vendor lanes that require entitlement must degrade to "lane unavailable" rather than
 failing the run. Public users will not have that access, and a benchmark that refuses
