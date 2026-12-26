@@ -93,7 +93,8 @@ Adapter diagnostics are bounded lifecycle edges, never per-chunk log spam.
 Implemented adapters: the mock, the vLLM realtime WebSocket dialect (`realtime-ws`),
 NVIDIA Riva public gRPC (`riva-grpc`), and the NIM transcription WebSocket
 (`nim-realtime`, `/v1/realtime?intent=transcription`). `nim-realtime` is not the
-vLLM dialect. Offline HTTP or gRPC transcription is still planned.
+vLLM dialect. `riva-grpc` covers both Riva calls: `StreamingRecognize`, and in offline mode one
+unary `Recognize` per session. An adapter for offline HTTP transcription is still planned.
 
 ### Runner
 
