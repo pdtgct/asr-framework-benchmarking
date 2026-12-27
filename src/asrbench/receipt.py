@@ -159,17 +159,21 @@ def build_receipt(
             percentile_method=config.run.percentile_method,
             warmup_excluded=len(warmup),
             language=config.workload.language,
+            window_s=_window(trial),
         )
         rendered_trials.append(
             {
                 "trial_index": trial["trial_index"],
                 "warmup_excluded": len(warmup),
                 "cell_wall_span_s": float(trial["wall_span_s"]),
+                "cell_window_s": _window_list(trial),
                 "outcomes": [outcome_dict(item) for item in outcomes],
                 "warmup_outcomes": [outcome_dict(item) for item in warmup],
                 "reduction": reduction,
             }
         )
+        if trial.get("grid") is not None:
+            rendered_trials[-1]["grid"] = trial["grid"]
     summary = summarize_trials(
         [item["reduction"] for item in rendered_trials],
         measured,
@@ -278,6 +282,19 @@ def build_receipt(
         "summary": summary,
     }
     return cast(dict[str, Any], json_ready(receipt))
+
+
+def _window(trial: dict[str, Any]) -> tuple[float, float] | None:
+    start = trial.get("span_start_s")
+    end = trial.get("span_end_s")
+    if start is None or end is None:
+        return None
+    return (float(start), float(end))
+
+
+def _window_list(trial: dict[str, Any]) -> list[float] | None:
+    window = _window(trial)
+    return None if window is None else [window[0], window[1]]
 
 
 def _manifest_dataset(

@@ -1,0 +1,31 @@
+{
+  "workload": {
+    "manifest": {
+      "path": "corpus/librispeech-test-clean/manifest.json"
+    },
+    "mode": "offline",
+    "pacing": false,
+    "lanes": 32,
+    "iterations": 3,
+    "warmup": 0,
+    "trials": 3,
+    "timeout_s": 120,
+    "language": "en"
+  },
+  "target": {
+    "endpoint_url": "http://127.0.0.1:8000",
+    "transport": "http-transcription",
+    "model": "set-with---model",
+    "checkpoint_id": "set-with---checkpoint-id",
+    "checkpoint_source": "unverified",
+    "transport_options": {
+      "path": "/v1/audio/transcriptions"
+    }
+  },
+  "run": {
+    "pass_policy": {
+      "sustainability_policy": "completion_fraction",
+      "normalization_policy": "corpus_reference"
+    }
+  }
+}

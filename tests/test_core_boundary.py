@@ -31,6 +31,7 @@ _PACKAGE = _ROOT / "src" / "asrbench"
 #: the library would make the whole framework require it.
 _TRANSPORT_EXTRAS = {
     "websocket": Path("adapters"),
+    "http": Path("adapters"),
     "riva": Path("adapters"),
     # Not a transport: the vendored Open ASR normalizers, imported only
     # through importlib by asrbench.normalizers when a run names them.

@@ -209,6 +209,17 @@ run is legal (a smoke run) and is recorded, not refused: the corpus block's
 `complete` is false and `clips_scored < clip_count`. `balanced` is true when every
 scored clip was played the same number of times.
 
+### Scoring again
+
+A corpus receipt keeps what another normalizer needs and nothing else is
+required: every measured and warmup session in `trials[].outcomes[]` and
+`warmup_outcomes[]` carries its `clip_name` (`<clip id>.wav`) and its
+`transcript`, and `dataset.manifest.clips[]` carries every clip's id,
+duration and reference text. A session that failed has `transcript` null and
+stays in the denominator. Only the clips a run played have transcripts, so a
+full-corpus score needs `lanes * iterations >= clip_count`
+(`wer.corpus.complete`).
+
 ### The reduction
 
 `summary.*.wer.corpus` holds:

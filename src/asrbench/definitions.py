@@ -24,7 +24,12 @@ from asrbench.outcome import (
 # reader does not have to know the outcome field's historical name.
 TTFS_CLOCK = NATIVE_LATENCY_CLOCK
 
-SCHEMA_VERSION = "asrbench-receipt/6"
+#: ``8`` adds the lane engine's grid-schedule trace to outcomes
+#: (``chunk_scheduled_times_s``, ``end_signal_scheduled_s``,
+#: ``end_signal_sent_s``, ``text_event_times_s``, ``text_event_texts``), a
+#: trial's ``grid`` record, and the grid workload fields, which are hashed
+#: only when set.
+SCHEMA_VERSION = "asrbench-receipt/9"
 
 #: Bumped when reducer or comparison-key semantics change. Replaces the
 #: git commit in the hard comparison key, so a docs-only commit does not
@@ -48,8 +53,13 @@ SCHEMA_VERSION = "asrbench-receipt/6"
 #: RTFx with it; and, on riva-grpc, paces chunks against an absolute
 #: schedule from stream start. A consumer of ``5`` must re-run: a
 #: chunks-plus-one session that read invalid now reads measured, and a
-#: paced riva-grpc cell no longer accumulates sleep drift.
-MEASUREMENT_SEMANTICS_VERSION = "6"
+#: paced riva-grpc cell no longer accumulates sleep drift. ``7`` paces
+#: realtime-ws on the same absolute schedule, sends its final commit
+#: right after the last chunk instead of after one more chunk's sleep,
+#: records its send trace, and stamps every session's runner interval
+#: for achieved concurrency. A consumer of ``6`` must re-run any
+#: realtime-ws baseline: its finalization included one client sleep.
+MEASUREMENT_SEMANTICS_VERSION = "7"
 
 GPU_IDENTITY_SERVER_DECLARED = "server_declared"
 GPU_IDENTITY_CLIENT_PROBE = "client_probe"
@@ -112,7 +122,10 @@ RESPONSE_LATENCY_DEFINITION = (
 )
 FINALIZATION_DEFINITION = (
     "Seconds from the last audio sample sent to the final result "
-    "received, on the client monotonic clock. A session that did not "
+    "received, on the client monotonic clock. A session with a delayed "
+    "end signal (end_signal_delay_ms) instead counts from when its end "
+    "signal was due to its last transcript event, and its clock names "
+    "that origin. A session that did not "
     "complete stays in n_total and contributes no sample. A negative "
     'on a completed session is kept. Not NVIDIA\'s "final latency" '
     "column: riva_streaming_asr_client pairs response i with chunk i and "
@@ -323,6 +336,60 @@ PACING_FIDELITY_TOLERANCE_FRACTION = "0.05"
 PACING_FIDELITY_UNAVAILABLE_REASON = "client_send_trace_not_in_outcome"
 PACING_FIDELITY_NOT_PACED_REASON = "pacing_disabled"
 RIVA_PACING_SCHEDULE = "absolute_from_stream_start"
+#: Same schedule name on realtime-ws; the two transports pace alike.
+REALTIME_PACING_SCHEDULE = RIVA_PACING_SCHEDULE
+REALTIME_PACING_SCHEDULE_DEFINITION = (
+    "realtime-ws paces against an absolute schedule from stream start, "
+    "with either client: stream start is taken after the cohort barrier "
+    "release and, for lifecycles that send the start commit first (full, "
+    "disconnect, abort), after that commit; chunk i is sent no earlier "
+    "than stream start plus i times chunk_ms plus the duration of chunk "
+    "i; the final commit is sent immediately after the last chunk. Before "
+    "measurement semantics 7 the aiohttp client slept chunk_ms after "
+    "every chunk, the last included, so its finalization included one "
+    "client sleep."
+)
+GRID_SCHEDULE_DEFINITION = (
+    "Lane engine only. Each lane has a grid of ticks chunk_ms apart, "
+    "starting one second after the trial starts plus the lane's phase: a "
+    "draw from [0, chunk_ms) seeded by phase_seed plus the trial index, "
+    "or 0 for every lane when phase_seed is null. A session's chunk i is "
+    "due at its stream start plus (i + 1) times chunk_ms, on a tick, a "
+    "short last chunk included; the stream opens (the start commit, or "
+    "the gRPC call and its config) at the stream start, one tick before "
+    "the first chunk; the end signal is due end_signal_delay_ms after the "
+    "last chunk was due. Each outcome records its planned first chunk and "
+    "chunk count, so a session that failed keeps its due times. The next "
+    "session "
+    "of the lane is due to send its first chunk on the first tick at "
+    "least restart_gap_ticks ticks after the end signal was due. If the "
+    "previous session's adapter call has not returned by one tick before "
+    "that, the lane waits for it and the first chunk goes on the first "
+    "tick at least one tick after it returned: a late restart, counted on "
+    "the session that follows. Lane k plays clips k, k plus lanes, and so "
+    "on; the trial's record lists each clip's chunk count. A lane starts "
+    "no session whose first chunk would be due after "
+    "ramp_s plus window_s plus tail_s from the grid's start. Delays count "
+    "from when the chunk or end signal was due; the window "
+    "[ramp_s, ramp_s plus window_s) from the grid's start counts a final "
+    "by its end signal's due time and a text by its chunk's due time."
+)
+ACHIEVED_CONCURRENCY_CLOCK = "client_monotonic/runner_session_interval"
+ACHIEVED_CONCURRENCY_DEFINITION = (
+    "Open sessions over the measured trial window [span start, span "
+    "end), warmup excluded. A session is open on the half-open interval "
+    "[runner_started_s, runner_ended_s): from just before the runner "
+    "calls the adapter to just after the adapter returns or fails, so a "
+    "timed-out or errored session holds its interval like any other. An "
+    "end and a start at the same instant count the end first. mean is "
+    "the summed open time inside the window divided by the window; peak "
+    "is the largest open count; full_fraction is the fraction of the "
+    "window with at least lanes sessions open. A session without both "
+    "stamps, or whose end precedes its start, is counted in "
+    "n_without_interval and contributes nothing."
+)
+ACHIEVED_CONCURRENCY_POOLED_REASON = "window_is_per_trial"
+ACHIEVED_CONCURRENCY_UNAVAILABLE_REASON = "no_trial_window"
 RIVA_PACING_SCHEDULE_DEFINITION = (
     "riva-grpc paces against an absolute schedule from stream start, as "
     "riva_streaming_asr_client does: chunk i is sent no earlier than "
@@ -480,10 +547,13 @@ FRONTIER_DEFINITION = (
     "or checkpoints are not drawn on one edge."
 )
 RUNNER_HANG_GUARD_DEFINITION = (
-    "The runner hang guard waits twice timeout_s, plus one timeout_s "
-    "for the cohort barrier, plus the clip duration when pacing, plus "
-    f"{RUNNER_HANG_GRACE_S} seconds. realtime-ws may spend timeout_s "
-    "waiting for session.updated and timeout_s again waiting for the "
+    "The runner hang guard waits the handshake bound, plus one timeout_s "
+    "for the cohort barrier, plus one timeout_s for the final, plus the "
+    f"clip duration when pacing, plus {RUNNER_HANG_GRACE_S} seconds. The "
+    "handshake bound is timeout_s, or the larger of timeout_s and "
+    "session_ack_grace_s when realtime-ws runs with session_ack none. "
+    "realtime-ws may spend the handshake bound waiting for "
+    "session.updated or a rejection and timeout_s again waiting for the "
     "final, and a peer may spend timeout_s at the barrier on the "
     "slowest handshake. The adapter owns each timeout_s and may return "
     "a partial outcome. The guard replaces the outcome only when the "
@@ -622,6 +692,26 @@ RIVA_OFFLINE_RECOGNIZE_DEFINITION = (
     "audio_processed; asrbench uses the clip duration, keeps the server "
     "value as server_audio_processed_s residue, and reports "
     "server_audio_rtfx beside it (SERVER_AUDIO_RTFX_DEFINITION)."
+)
+HTTP_OFFLINE_TRANSCRIPTION_DEFINITION = (
+    "In offline mode http-transcription posts the whole clip as one "
+    "multipart WAV file to an OpenAI-style transcription route and reads "
+    "one JSON body (response_format json, stream false). The clock starts "
+    "when the request is handed to the HTTP client, after the clip is read "
+    "and the lane barrier, and stops when the response body has been read. "
+    "First and last audio sent are both that start, so finalization_s is "
+    "the request latency, as for the riva-grpc offline Recognize, and TTFS "
+    "is empty. Lanes are requests kept in flight. The span of "
+    "aggregate_rtfx also covers each lane's first TCP connect, because one "
+    "connection pool serves the run and a lane's first request opens its "
+    "connection; later requests reuse it. A refusal such as 429 or 503, an "
+    "error body, a redirect, a lost connection, a timeout and a body "
+    "without text each leave the session in the denominators as an errored "
+    "or timed-out session, with the HTTP status, if there was one, on its "
+    "protocol error; an empty text is a completed session with an empty "
+    "transcript. Word offsets and word_latency_s are not applicable. The "
+    "server's usage seconds are an integer and are kept as "
+    "server_usage_audio_s residue only."
 )
 SERVER_AUDIO_RTFX_CLOCK = "client_monotonic/benchmark_wall_span"
 SERVER_AUDIO_RTFX_DEFINITION = (

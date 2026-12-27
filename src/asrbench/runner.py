@@ -25,6 +25,7 @@ an exception that fails the process.
 from __future__ import annotations
 
 import asyncio
+import math
 import tempfile
 import time
 import uuid
@@ -198,9 +199,8 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
         An adapter the runner can call.
 
     Raises:
-        ConfigError: The transport is unknown, the realtime WebSocket
-            adapter was asked to open its own client session, or a
-            transport extra is not installed.
+        ConfigError: The transport or realtime-ws client is unknown, or
+            a transport extra is not installed.
     """
     if target.transport == "mock":
         from asrbench.adapters.mock import MockAdapter
@@ -222,12 +222,35 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
             raise ConfigError("mock transcripts must map clip names to text")
         return MockAdapter(transcript, every, scripts)
     if target.transport == "realtime-ws":
+        client = target.transport_options.get("client", "aiohttp")
+        if client == "lane-engine":
+            from asrbench.adapters.lane_engine import LaneEngineAdapter
+
+            return LaneEngineAdapter.from_target(target)
+        if client == "aiohttp":
+            try:
+                from asrbench.adapters.realtime_ws import (
+                    RealtimeWebSocketAdapter,
+                )
+            except ImportError as error:
+                raise ConfigError(
+                    "realtime-ws with client aiohttp needs the websocket "
+                    f"extra: {error}"
+                ) from error
+            from asrbench.adapters.session_ack import session_ack_options
+
+            ack, grace = session_ack_options(target.transport_options)
+            return RealtimeWebSocketAdapter.owning_session(
+                session_ack=ack, session_ack_grace_s=grace
+            )
         raise ConfigError(
-            "realtime-ws needs a caller-owned client session; "
-            "pass the adapter to run_benchmark instead of asking the CLI "
-            "to open it"
+            f"realtime-ws client {client!r} is not aiohttp or lane-engine"
         )
     if target.transport == "riva-grpc":
+        if target.transport_options.get("client") == "lane-engine":
+            from asrbench.adapters.lane_engine import LaneEngineAdapter
+
+            return LaneEngineAdapter.from_target(target)
         from asrbench.adapters.riva_grpc import RivaGrpcAdapter
 
         return RivaGrpcAdapter.from_target(target)
@@ -235,6 +258,12 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
         from asrbench.adapters.nim_realtime import NimRealtimeAdapter
 
         return NimRealtimeAdapter.from_target(target)
+    if target.transport == "http-transcription":
+        from asrbench.adapters.http_transcription import (
+            HttpTranscriptionAdapter,
+        )
+
+        return HttpTranscriptionAdapter.from_target(target)
     raise ConfigError(
         f"unknown transport {target.transport!r}. A further protocol "
         "plugs in by handling its transport name in load_adapter. An "
@@ -244,7 +273,13 @@ def load_adapter(target: TargetSpec) -> TransportAdapter:
     )
 
 
-def hang_guard_s(timeout_s: float, audio_s: float, *, pacing: bool) -> float:
+def hang_guard_s(
+    timeout_s: float,
+    audio_s: float,
+    *,
+    pacing: bool,
+    handshake_s: float | None = None,
+) -> float:
     """Return the runner's hang budget for one session.
 
     realtime-ws may spend ``timeout_s`` before the barrier and
@@ -256,12 +291,26 @@ def hang_guard_s(timeout_s: float, audio_s: float, *, pacing: bool) -> float:
             once for the barrier.
         audio_s: Clip duration.
         pacing: When true, real-time send time is added.
+        handshake_s: The handshake's own bound when it is not
+            ``timeout_s`` (realtime-ws ``session_ack`` ``none`` waits its
+            grace); the guard budgets the larger of the two.
 
     Returns:
         Seconds. The adapter may return a partial outcome before this.
     """
     paced = audio_s if pacing else 0.0
-    return 2 * timeout_s + timeout_s + paced + RUNNER_HANG_GRACE_S
+    handshake = max(timeout_s, handshake_s or 0.0)
+    return handshake + timeout_s + timeout_s + paced + RUNNER_HANG_GRACE_S
+
+
+def _handshake_s(target: TargetSpec) -> float | None:
+    """Return the realtime-ws handshake bound when it is not ``timeout_s``."""
+    if target.transport != "realtime-ws":
+        return None
+    from asrbench.adapters.session_ack import session_ack_options
+
+    ack, grace = session_ack_options(target.transport_options)
+    return grace if ack == "none" else None
 
 
 def lane_entries(
@@ -335,6 +384,7 @@ async def run_benchmark(
     chosen = adapter if adapter is not None else load_adapter(config.target)
     _refuse_unsent_options(chosen, config.workload)
     chosen_clock = clock if clock is not None else SystemClock()
+    real_clock = isinstance(chosen_clock, SystemClock)
     directory = materialize_dir
     if directory is None:
         directory = Path(tempfile.mkdtemp(prefix="asrbench-"))
@@ -358,6 +408,11 @@ async def run_benchmark(
     start_marker = started_at if started_at is not None else utc_timestamp()
     trials: list[dict[str, Any]] = []
     try:
+        # An adapter with a start-up handshake refuses the run here
+        # rather than failing every session.
+        start = getattr(chosen, "start", None)
+        if start is not None:
+            await start()
         for trial_index in range(config.workload.trials):
             warmup_groups = await _phase(
                 config,
@@ -368,21 +423,33 @@ async def run_benchmark(
                 count=config.workload.warmup,
                 plays=plays,
                 barrier=None,
+                stamp=real_clock,
             )
-            barrier = CohortBarrier(
-                len(assigned), timeout_s=config.workload.timeout_s
-            )
+            grid: dict[str, Any] | None = None
             span_start = chosen_clock.monotonic()
-            measured_groups = await _phase(
-                config,
-                chosen,
-                assigned,
-                trial_index=trial_index,
-                phase="measured",
-                count=config.workload.iterations,
-                plays=plays,
-                barrier=barrier,
-            )
+            if config.workload.window_s is not None:
+                measured_groups, grid = await _grid_phase(
+                    config,
+                    chosen,
+                    assigned,
+                    trial_index=trial_index,
+                    plays=plays,
+                )
+            else:
+                barrier = CohortBarrier(
+                    len(assigned), timeout_s=config.workload.timeout_s
+                )
+                measured_groups = await _phase(
+                    config,
+                    chosen,
+                    assigned,
+                    trial_index=trial_index,
+                    phase="measured",
+                    count=config.workload.iterations,
+                    plays=plays,
+                    barrier=barrier,
+                    stamp=real_clock,
+                )
             span_end = chosen_clock.monotonic()
             warmup = [item for group in warmup_groups for item in group]
             measured = [item for group in measured_groups for item in group]
@@ -390,8 +457,13 @@ async def run_benchmark(
                 {
                     "trial_index": trial_index,
                     "wall_span_s": span_end - span_start,
+                    # The window is on the clock the runner stamps each
+                    # session with, so an injected clock has none.
+                    "span_start_s": span_start if real_clock else None,
+                    "span_end_s": span_end if real_clock else None,
                     "outcomes": measured,
                     "warmup_outcomes": warmup,
+                    "grid": grid,
                 }
             )
     finally:
@@ -484,6 +556,8 @@ def _load_corpus(config: ResolvedConfig) -> Manifest | None:
 
 
 _OPTION_NAMES = (
+    "end_signal_delay_ms",
+    "window_s",
     "language",
     "punctuation",
     "diarization",
@@ -536,6 +610,7 @@ async def _phase(
     count: int,
     plays: list[tuple[Path, float, int]],
     barrier: CohortBarrier | None,
+    stamp: bool,
 ) -> list[list[SessionOutcome]]:
     groups: list[list[SessionOutcome]] = list(
         await asyncio.gather(
@@ -552,6 +627,7 @@ async def _phase(
                     plays=plays,
                     lanes=len(assigned),
                     barrier=barrier,
+                    stamp=stamp,
                 )
                 for lane, (index, entry) in enumerate(assigned)
             )
@@ -573,6 +649,7 @@ async def _lane_sessions(
     plays: list[tuple[Path, float, int]],
     lanes: int,
     barrier: CohortBarrier | None,
+    stamp: bool,
 ) -> list[SessionOutcome]:
     outcomes: list[SessionOutcome] = []
     for index in range(count):
@@ -595,6 +672,7 @@ async def _lane_sessions(
                 wav_path=wav_path,
                 sample_rate=rate,
                 barrier=barrier if index == 0 else None,
+                stamp=stamp,
             )
         )
     return outcomes
@@ -614,6 +692,8 @@ async def _session(
     wav_path: Path,
     sample_rate: int,
     barrier: CohortBarrier | None,
+    stamp: bool,
+    stream_start_s: float | None = None,
 ) -> SessionOutcome:
     kind = "w" if phase == "warmup" else "i"
     request = SessionRequest(
@@ -635,10 +715,23 @@ async def _session(
         lookahead_frames=entry.lookahead_frames,
         workload_mode=config.workload.mode,
         sample_rate_hertz=sample_rate,
+        end_signal_delay_ms=config.workload.end_signal_delay_ms,
+        stream_start_s=stream_start_s,
     )
     guard = hang_guard_s(
-        config.workload.timeout_s, audio_s, pacing=config.workload.pacing
+        config.workload.timeout_s,
+        audio_s,
+        pacing=config.workload.pacing,
+        handshake_s=_handshake_s(config.target),
     )
+    if stream_start_s is not None:
+        # The session waits for its scheduled start.
+        guard += max(0.0, stream_start_s - time.monotonic())
+    if config.workload.end_signal_delay_ms is not None:
+        guard += config.workload.end_signal_delay_ms / 1000
+    # Session interval for achieved concurrency, on the clock adapters
+    # stamp outcomes with.
+    started = time.monotonic()
     try:
         outcome = await asyncio.wait_for(
             adapter.run(request, admission_barrier=barrier),
@@ -649,10 +742,150 @@ async def _session(
     except Exception as error:  # noqa: BLE001 - a lane must stay data
         outcome = _failed(request, audio_s, timed_out=False, error=error)
     finally:
+        ended = time.monotonic()
         if barrier is not None:
             await barrier.abandon(request.label)
+    if stamp:
+        # An injected span clock has no session interval: the stamps
+        # would be on a different clock from the window.
+        outcome.runner_started_s = started
+        outcome.runner_ended_s = ended
     _record_entry(outcome, population_index, entry)
     return outcome
+
+
+#: Seconds from the trial's start to the start of every lane's grid, so the
+#: first sessions can connect before their first chunk is due.
+GRID_LEAD_S = 1.0
+
+
+def grid_phases(lanes: int, chunk_ms: int, seed: int | None) -> list[float]:
+    """Return each lane's phase in seconds, in ``[0, chunk_ms)``.
+
+    ``None`` keeps every lane in phase. The draw uses its own
+    :class:`random.Random`, so it depends only on the seed.
+    """
+    if seed is None:
+        return [0.0] * lanes
+    import random
+
+    draw = random.Random(seed)
+    return [draw.random() * chunk_ms / 1000 for _ in range(lanes)]
+
+
+def next_tick(grid_s: float, tick_s: float, at_s: float) -> float:
+    """Return the first tick ``grid_s + m * tick_s`` at or after ``at_s``."""
+    if at_s <= grid_s:
+        return grid_s
+    steps = math.ceil((at_s - grid_s) / tick_s - 1e-9)
+    return grid_s + steps * tick_s
+
+
+def grid_chunks(audio_s: float, tick_s: float) -> int:
+    """Return how many chunks of ``tick_s`` a clip of ``audio_s`` sends."""
+    return max(1, math.ceil(round(audio_s / tick_s, 6)))
+
+
+async def _grid_phase(
+    config: ResolvedConfig,
+    adapter: TransportAdapter,
+    assigned: list[tuple[int, PopulationEntry]],
+    *,
+    trial_index: int,
+    plays: list[tuple[Path, float, int]],
+) -> tuple[list[list[SessionOutcome]], dict[str, Any]]:
+    """Run one trial on the grid schedule (``GRID_SCHEDULE_DEFINITION``)."""
+    workload = config.workload
+    tick = workload.chunk_ms / 1000
+    seed = (
+        None
+        if workload.phase_seed is None
+        else workload.phase_seed + trial_index
+    )
+    phases = grid_phases(len(assigned), workload.chunk_ms, seed)
+    origin = time.monotonic() + GRID_LEAD_S
+    ramp = workload.ramp_s or 0.0
+    assert workload.window_s is not None
+    window_start = origin + ramp
+    window_end = window_start + workload.window_s
+    deadline = window_end + (workload.tail_s or 0.0)
+    gap = workload.restart_gap_ticks or 0
+    delay = (workload.end_signal_delay_ms or 0) / 1000
+    late: list[int] = [0] * len(assigned)
+
+    async def lane_sessions(
+        lane: int, index: int, entry: PopulationEntry
+    ) -> list[SessionOutcome]:
+        grid = origin + phases[lane]
+        first_due = grid + tick
+        outcomes: list[SessionOutcome] = []
+        iteration = 0
+        restart_late = False
+        while first_due <= deadline:
+            wav_path, audio_s, rate = plays[
+                assign_clip(
+                    lane=lane,
+                    iteration=iteration,
+                    lanes=len(assigned),
+                    clip_count=len(plays),
+                )
+            ]
+            outcome = await _session(
+                config,
+                adapter,
+                entry,
+                population_index=index,
+                trial_index=trial_index,
+                lane=lane,
+                phase="measured",
+                iteration=iteration,
+                audio_s=audio_s,
+                wav_path=wav_path,
+                sample_rate=rate,
+                barrier=None,
+                stamp=True,
+                stream_start_s=first_due - tick,
+            )
+            chunks = grid_chunks(audio_s, tick)
+            outcome.protocol_extras["late_restart"] = restart_late
+            outcome.protocol_extras["grid_first_chunk_due_s"] = first_due
+            outcome.protocol_extras["grid_chunks"] = chunks
+            outcomes.append(outcome)
+            # Planned, so a failed session restarts on the same schedule.
+            end_due = first_due + (chunks - 1) * tick + delay
+            planned = next_tick(grid, tick, end_due + gap * tick)
+            returned = outcome.runner_ended_s or time.monotonic()
+            restart_late = returned > planned - tick
+            if restart_late:
+                late[lane] += 1
+                planned = next_tick(grid, tick, returned + tick)
+            first_due = planned
+            iteration += 1
+        return outcomes
+
+    groups = list(
+        await asyncio.gather(
+            *(
+                lane_sessions(lane, index, entry)
+                for lane, (index, entry) in enumerate(assigned)
+            )
+        )
+    )
+    record = {
+        "definition_version": 1,
+        "origin_s": origin,
+        "lane_phases_s": phases,
+        "phase_seed": seed,
+        "window_start_s": window_start,
+        "window_end_s": window_end,
+        "deadline_s": deadline,
+        "tick_s": tick,
+        "restart_gap_ticks": gap,
+        "end_signal_delay_ms": workload.end_signal_delay_ms,
+        "late_restarts": sum(late),
+        "play_chunks": [grid_chunks(play[1], tick) for play in plays],
+    }
+    return groups, record
 
 
 def _failed(

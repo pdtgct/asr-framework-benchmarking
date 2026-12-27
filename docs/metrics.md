@@ -144,7 +144,11 @@ stream, 8.0 at eight. Read it as "this many real-time streams sustained," and re
 the latency percentiles for responsiveness. Offline RTFX is a genuine throughput
 ratio and may be far larger; the two are not interchangeable, and a paced run with
 pacing merely disabled is not an offline substitute because it still exercises
-realtime admission and buffering.
+realtime admission and buffering. Offline runs over `riva-grpc` (unary `Recognize`) and
+over `http-transcription` (one multipart file per request) take the same timing: the
+request start is first and last audio sent, the response is the final, and the
+transport's connection setup is the only difference
+(`RIVA_OFFLINE_RECOGNIZE_DEFINITION`, `HTTP_OFFLINE_TRANSCRIPTION_DEFINITION`).
 
 **Sustained streams at SLO is the headline capacity number**, because it is the only
 one that cannot be improved by degrading service. RTFX rises when a server admits

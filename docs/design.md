@@ -93,7 +93,11 @@ Adapter diagnostics are bounded lifecycle edges, never per-chunk log spam.
 Implemented adapters: the mock, the vLLM realtime WebSocket dialect (`realtime-ws`),
 NVIDIA Riva public gRPC (`riva-grpc`), and the NIM transcription WebSocket
 (`nim-realtime`, `/v1/realtime?intent=transcription`). `nim-realtime` is not the
-vLLM dialect. Offline HTTP or gRPC transcription is still planned.
+vLLM dialect. `riva-grpc` covers both Riva calls: `StreamingRecognize`, and in offline mode one
+unary `Recognize` per session. The offline HTTP adapter (`http-transcription`, needs the `http`
+extra) posts one multipart file per session to an OpenAI-style transcription route. It is offline
+only, and its timing, barrier and error classes follow the unary `Recognize` so the two offline
+transports report comparable RTFx, latency per file and WER. See [`offline-http.md`](offline-http.md).
 
 ### Runner
 
@@ -126,7 +130,11 @@ score.
 ### Receipt and reporters
 
 The receipt is JSON, authoritative, and one per run. Schema
-`asrbench-receipt/6` and measurement semantics `6`. Schema 6 adds the
+`asrbench-receipt/9` and measurement semantics `7`. Schema 9 adds one emitted
+definition, `HTTP_OFFLINE_TRANSCRIPTION_DEFINITION`, and changes no field, so a
+schema 8 receipt holds the same numbers under the same definitions; `compare`
+still refuses the pair, because the schema version is part of the comparison
+key. Schema 6 adds the
 Riva compat intermediate/final split, `n_trailing_extra_ignored`, and a
 measured `pacing_fidelity` block (it leaves the `unavailable` list), and
 records `response_final_flags` on each outcome. It also records NIM
